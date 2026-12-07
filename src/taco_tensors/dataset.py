@@ -16,9 +16,9 @@ import numpy as np
 import pyarrow as pa
 
 from .backend import SAMPLE_LEVEL, Backend, open_backend
+from .contract import CONTRACT_KEYS, SCHEME_CLASSES, Calibration, MLContract, Slot, SlotKind, contract_key
 from .tensor import decode as decode_tensor
 from .tensor import is_tensor
-from .contract import CONTRACT_KEYS, SCHEME_CLASSES, Calibration, MLContract, Slot, SlotKind, contract_key
 
 DATA_DIR = "DATA"
 

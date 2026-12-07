@@ -279,7 +279,7 @@ def _modality(kind: SlotKind, raster: dict[str, Any], amended: dict[str, Any] | 
     count = len(aeoi[1]) if aeoi else len(amended["bands"]) if amended else 0
     if count == 0:
         return None
-    if aeoi and types.get(aeoi[0][0], {}).get("type") == "hyperspectral" or count >= 50:
+    if (aeoi and types.get(aeoi[0][0], {}).get("type") == "hyperspectral") or count >= 50:
         return Modality.HYPERSPECTRAL
     return Modality.OPTICAL if count <= 4 else Modality.MULTISPECTRAL
 
@@ -301,7 +301,7 @@ def _kind(ref: str, is_file: bool, document: dict[str, Any], raster: dict[str, A
     kind = _column_type(document, ref) or ""
     if ref in document.get("labels:columns", {}):
         return SlotKind.CLASS_SEQUENCE if kind.startswith("list") else SlotKind.CLASS_INDEX
-    if kind.startswith("list<string") or kind.startswith("list<large_string"):
+    if kind.startswith(("list<string", "list<large_string")):
         return SlotKind.TEXT_SEQUENCE
     if kind in ("string", "large_string"):
         return SlotKind.TEXT
@@ -326,7 +326,7 @@ def decode(document: dict[str, Any]) -> MLContract:
     slots: dict[str, list[Slot]] = {"input": [], "target": []}
     for role, refs in (("input", document.get("ml:inputs", [])), ("target", document.get("ml:targets", []))):
         for ref in refs:
-            is_file = ref in structure or ref in raster_all or "." in ref.rsplit("/", 1)[-1] and ":" not in ref
+            is_file = ref in structure or ref in raster_all or ("." in ref.rsplit("/", 1)[-1] and ":" not in ref)
             raster = raster_all.get(ref, {})
             policy = dict(policy_all.get(ref, {}))
             kind = SlotKind(policy.pop("kind")) if "kind" in policy else _kind(ref, is_file, document, raster)
