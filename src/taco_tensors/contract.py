@@ -14,12 +14,16 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import Field, model_validator
-from taco.metadata._base import CollectionModel, ScopedModel
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-# `Calibration` and `ProcessingLevel` are also fields of TACO's own `Scaling`, so
-# they are TACO's classes rather than copies.
-from taco.metadata.asset import Calibration, ProcessingLevel
+
+class ScopedModel(BaseModel):
+    """A frozen model that refuses unknown fields."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+CollectionModel = ScopedModel
 
 
 class _Vocabulary(str, Enum):
@@ -33,6 +37,27 @@ class _Vocabulary(str, Enum):
         return self.value
 
     __format__ = str.__format__      # so f"{value:>12}" pads the name, too
+
+
+class Calibration(_Vocabulary):
+    """Whether the stored values convert back to a physical quantity."""
+
+    PHYSICAL = "physical"                #: already in `units`, e.g. 284.3 K
+    SCALED = "scaled"                    #: `value * scale_factor + scale_offset` gives `units`
+    DIGITAL_NUMBER = "digital_number"    #: a real quantity, but no conversion published here
+    REQUANTISED = "requantised"          #: rescaled to fit a storage type, original range lost
+    RENDER = "render"                    #: an 8-bit picture of the data, e.g. a SAR quicklook
+    UNDECLARED = "undeclared"            #: the publisher does not say
+
+
+class ProcessingLevel(_Vocabulary):
+    """How far the values have been processed from raw sensor output."""
+
+    TOA = "toa"                          #: top of atmosphere, e.g. Sentinel-2 L1C
+    BOA = "boa"                          #: bottom of atmosphere, e.g. Sentinel-2 L2A
+    DERIVED = "derived"                  #: computed from another product, e.g. an index
+    NA = "n/a"                           #: not applicable, e.g. an annotation raster
+    UNKNOWN = "unknown"                  #: not stated
 
 
 class SlotKind(_Vocabulary):
@@ -230,8 +255,6 @@ class Slot(ScopedModel):
 
 class MLContract(CollectionModel):
     """What a model reads and what it predicts, for this collection."""
-
-    __taco_namespace__ = "ml"
 
     inputs: list[Slot]
     targets: list[Slot] = Field(default_factory=list)

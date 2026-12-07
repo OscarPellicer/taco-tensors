@@ -87,6 +87,8 @@ class ForkBackend:
     """A container read with TACO 0.8's reader: one archive, the parts of one
     collection, a FOLDER, or a TACOCAT."""
 
+    sample_level = SAMPLE_LEVEL
+
     def __init__(self, parts: Sequence[str]) -> None:
         from taco.reader.dataset import Dataset as _Reader
 
@@ -223,9 +225,105 @@ class ForkBackend:
         return f"/vsisubfile/{offset}_{size},{self.files[part]}"
 
 
+class UpstreamBackend:
+    """A TACO 4.0.0 container read with upstream TACO (``taco-eo`` 0.17): one ZIP or
+    FOLDER. Its levels are ``samples``, ``sample`` and ``sample/<folder>``.
+
+    Rumi payloads keep their header in the level's ``rumi:header`` column; it is
+    collected here so a payload is decoded without reading the file twice.
+    """
+
+    sample_level = "samples"
+
+    def __init__(self, parts: Sequence[str]) -> None:
+        import taco
+
+        if len(parts) != 1:
+            raise ValueError("the TACO 4 backend reads one archive or folder")
+        path = str(parts[0])
+        self.path = path
+        self.parts = (path,)
+        self.files = {Path(path).name: path}
+        self.is_catalog = False
+        self.catalog = None
+        self.reader = taco.open_dataset(path)
+        if Path(path).is_dir():
+            self.documents = [json.loads((Path(path) / "COLLECTION.json").read_text())]
+        else:
+            with zipfile.ZipFile(path) as archive:
+                self.documents = [json.loads(archive.read("COLLECTION.json"))]
+        self.headers: dict[str, bytes] = {}
+        #: Per Rumi payload, the nodata each source file (each Cube frame) tagged.
+        self.nodata: dict[str, list[float | None]] = {}
+
+    def level_names(self) -> Sequence[str]:
+        return list(self.documents[0]["taco:metadata"])
+
+    def level(self, name: str) -> pa.Table:
+        return self.reader.sql(f'SELECT * FROM "{name}" ORDER BY "internal:current_id"')
+
+    def sample_rows(self, table: pa.Table) -> list[tuple[str, int]]:
+        part = next(iter(self.files))
+        return [(part, int(i)) for i in table.column("internal:current_id").to_pylist()]
+
+    def row_parts(self, table: pa.Table) -> list[str]:
+        return [next(iter(self.files))] * table.num_rows
+
+    def payloads(self) -> dict[str, dict[str, tuple[int, int]]]:
+        found: dict[str, tuple[int, int]] = {}
+        folder = Path(self.path).is_dir()
+        for name in self.level_names():
+            if name == self.sample_level:
+                continue
+            table = self.level(name)
+            paths = table.column("internal:relative_path").to_pylist()
+            if folder or "internal:offset" not in table.column_names:
+                offsets = sizes = [None] * len(paths)
+                found.update((p, (0, -1)) for p in paths if p and Path(self.path, "DATA", p).is_file())
+            else:
+                offsets = table.column("internal:offset").to_pylist()
+                sizes = table.column("internal:size").to_pylist()
+                found.update({p: (o, s) for p, o, s in zip(paths, offsets, sizes, strict=True) if o is not None})
+            if "rumi:header" in table.column_names:
+                self.headers.update(zip(paths, table.column("rumi:header").to_pylist(), strict=True))
+            if "tensor:stored_nodata" in table.column_names:
+                self.nodata.update(zip(paths, table.column("tensor:stored_nodata").to_pylist(), strict=True))
+        return {next(iter(self.files)): found}
+
+    def holder(self, part: str, relative_path: str) -> str:
+        if Path(self.path).is_dir():
+            return str(Path(self.path) / "DATA" / relative_path)
+        return self.path
+
+    def read_bytes(self, part: str, relative_path: str, offset: int, size: int) -> bytes:
+        with Path(self.holder(part, relative_path)).open("rb") as handle:
+            handle.seek(offset)
+            return handle.read(size)
+
+    def gdal_path(self, part: str, relative_path: str, offset: int, size: int) -> str:
+        if Path(self.path).is_dir():
+            return self.holder(part, relative_path)
+        return f"/vsisubfile/{offset}_{size},{self.path}"
+
+
+def _taco_version(path: str) -> str | None:
+    """The `taco:version` of one archive or folder, or None for a catalog."""
+    try:
+        if Path(path).is_dir():
+            document = Path(path) / "COLLECTION.json"
+            return json.loads(document.read_text()).get("taco:version") if document.is_file() else None
+        with zipfile.ZipFile(path) as archive:
+            return json.loads(archive.read("COLLECTION.json")).get("taco:version")
+    except (OSError, KeyError, zipfile.BadZipFile, json.JSONDecodeError):
+        return None
+
+
 def open_backend(parts: Sequence[str]) -> Backend:
-    """The backend for a container named by one path or by its parts."""
+    """The backend for a container named by one path or by its parts: upstream TACO
+    for a 4.0.0 container, the TACO 0.8 fork otherwise."""
+    if len(parts) == 1 and (_taco_version(str(parts[0])) or "").startswith("4."):
+        return UpstreamBackend(parts)
     return ForkBackend(parts)
 
 
-__all__ = ["Backend", "ForkBackend", "open_backend"]
+__all__ = ["Backend", "ForkBackend", "UpstreamBackend", "open_backend"]

@@ -16,12 +16,15 @@ import numpy as np
 import pyarrow as pa
 
 from .backend import SAMPLE_LEVEL, Backend, open_backend
+from .tensor import decode as decode_tensor
+from .tensor import is_tensor
 from .contract import CONTRACT_KEYS, SCHEME_CLASSES, Calibration, MLContract, Slot, SlotKind, contract_key
 
 DATA_DIR = "DATA"
 
 #: Namespaces a contract's bare column name may be stored under, preferred first.
-COLUMN_NAMESPACES = ("tensor", "ml")
+#: `ds` holds a TACO 4 dataset's own columns.
+COLUMN_NAMESPACES = ("tensor", "ml", "ds")
 
 #: `prefix*[a,b].ext`, the spec's declaration of a leaf whose file count varies
 #: from sample to sample. The bracket is the permitted RANGE of that count, not
@@ -255,6 +258,15 @@ class Dataset:
         self._files = backend.files
         names = list(backend.files)
         document = backend.documents[0]
+        self._sample_level = getattr(backend, "sample_level", SAMPLE_LEVEL)
+        if is_tensor(document):
+            # A TACO 4.0.0 collection: the contract is spread over ml:, labels:,
+            # instrument: and tensor:, and is assembled from them.
+            self.collection = document
+            self._raster_records = document.get("tensor:raster", {})
+            self._init_contract(document, None)
+            return
+        self._raster_records = {}
         key = contract_key(document)
         if key is None:
             raise ValueError(f"{self.path} declares no {' or '.join(CONTRACT_KEYS)}; "
@@ -270,7 +282,7 @@ class Dataset:
 
     def _init_contract(self, document: dict[str, Any], key: str) -> None:
         self.collection = document
-        self.contract = MLContract.model_validate(document[key])
+        self.contract = decode_tensor(document) if key is None else MLContract.model_validate(document[key])
         slots = list(self.contract.inputs) + list(self.contract.targets)
         self._shrinkable = (not any(slot.kind in PIXEL_GEOMETRY for slot in slots)
                             and sum(slot.kind in SPATIAL for slot in slots) == 1)
@@ -282,7 +294,7 @@ class Dataset:
     @cached_property
     def table(self) -> pa.Table:
         """One row per sample: the sample level's metadata."""
-        return self.level(SAMPLE_LEVEL)
+        return self.level(self._sample_level)
 
     def level(self, name: str) -> pa.Table:
         """One metadata level's rows, read once and kept."""
@@ -340,7 +352,7 @@ class Dataset:
         level, colon, column = spec.partition(":")
         if colon and level in self._level_names:
             return level, column
-        return SAMPLE_LEVEL, spec
+        return self._sample_level, spec
 
     @staticmethod
     def _column(table: pa.Table, name: str) -> str | None:
@@ -363,7 +375,7 @@ class Dataset:
         column = self._column(table, name)
         if column is None:
             raise KeyError(f"{reference!r} is not a column of level {level!r}")
-        if level == SAMPLE_LEVEL:
+        if level == self._sample_level:
             return table.column(column)[index].as_py()
         values = table.column(column)
         return [values[row].as_py() for row in self._level_rows(index, level)]
@@ -371,7 +383,7 @@ class Dataset:
     def column(self, reference: str) -> pa.ChunkedArray:
         """A whole sample-level column, named as a contract reference names it."""
         level, name = self._reference(reference)
-        column = self._column(self.level(level), name) if level == SAMPLE_LEVEL else None
+        column = self._column(self.level(level), name) if level == self._sample_level else None
         if column is None:
             raise KeyError(f"{reference!r} is not a column of the sample level")
         return self.table.column(column)
@@ -443,6 +455,8 @@ class Dataset:
         those are dropped. A palette image is expanded to its colours first,
         because its single band holds palette positions, not the picture.
         """
+        if relative_path.endswith(".rumi"):
+            return self._rumi(part, relative_path, bands=bands)
         import warnings
 
         import rasterio
@@ -464,6 +478,38 @@ class Dataset:
                 raise ValueError(f"{relative_path}: {array.shape[0]} channels, but the "
                                  f"slot declares {bands}")
             array = array[:bands]
+        return array
+
+    def _rumi(self, part: str, relative_path: str, *, bands: int | None = None):
+        """Decode one Rumi payload in place: (B, H, W) for an Image, (T, B, H, W)
+        for a Cube. The header comes from the level's `rumi:header` column.
+
+        Rumi stores no nodata, so the value each source file tagged as nodata
+        (one per time step) is the row value `tensor:stored_nodata`, and is
+        masked here as GDAL masks a GeoTIFF's tag.
+        """
+        import rumi
+
+        header = self._backend.headers.get(relative_path)
+        path = self._gdal_path(part, relative_path)
+        if header is None:
+            header = rumi.info(source=path).header
+        array = np.asarray(rumi.read(path, header))
+        if bands and array.shape[-3] > bands:
+            array = array[..., :bands, :, :]
+        if self.masked:
+            fills = getattr(self._backend, "nodata", {}).get(relative_path) or []
+            mask = np.zeros(array.shape, bool)
+            for step, fill in enumerate(fills):
+                if fill is None:
+                    continue
+                frame = array if array.ndim == 3 else array[step]
+                hit = ~np.isfinite(frame) if math.isnan(fill) else frame == fill
+                if array.ndim == 3:
+                    mask |= hit
+                else:
+                    mask[step] |= hit
+            array = np.ma.array(array, mask=mask)
         return array
 
     def _shrink(self, width: int, height: int) -> int:
@@ -594,6 +640,19 @@ class Dataset:
                 return self._mask_ignored(array, slot)
             return self._mask_nodata(array.reshape(frames, channels, *array.shape[1:]), slot)
 
+        if len(names) == 1 and names[0].endswith(".rumi") and slot.kind in (
+                SlotKind.MASK_SERIES, SlotKind.RASTER_SERIES, SlotKind.MASK_SET):
+            # A Rumi Cube holds the whole series in one file, (T, B, H, W).
+            array = self._raster(part, names[0], bands=None if slot.kind is not SlotKind.RASTER_SERIES else bands)
+            if array.ndim == 3:
+                array = array[None]
+            if slot.kind is SlotKind.RASTER_SERIES:
+                return self._mask_nodata(array, slot)
+            array = array[:, 0]
+            if slot.kind is SlotKind.MASK_SET:
+                return np.asarray(array).astype(bool)
+            return self._mask_ignored(array, slot)
+
         if slot.kind in (SlotKind.MASK_SERIES, SlotKind.RASTER_SERIES) or len(names) > 1:
             label = slot.kind is SlotKind.MASK_SERIES
             frames = [self._raster(part, name, bands=None if label else bands) for name in names]
@@ -675,7 +734,7 @@ class Dataset:
             return None
         level, _ = self._reference(slot.time_field)
         times = self._lookup(index, slot.time_field, slot=slot)
-        if level != SAMPLE_LEVEL and isinstance(slot.path, str) and VARIABLE_LEAF.fullmatch(slot.path):
+        if level != self._sample_level and isinstance(slot.path, str) and VARIABLE_LEAF.fullmatch(slot.path):
             # One date per frame file. Put them in the frames' own order, which
             # is the number in each file name, not the order the rows were stored.
             times = self._in_frame_order(index, level, slot.path, times)
