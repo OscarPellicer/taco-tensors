@@ -179,6 +179,15 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
                 for identifier in instruments[ref]:
                     if identifier in (custom or {}):
                         out.instrument_custom[identifier] = custom[identifier]
+                # The product's own pixel size where it is not the sensor's (a mosaic
+                # resampled to 4.78 m from 3 m scenes): an amendment per band index.
+                first = instruments[ref][0]
+                table = (custom or {}).get(first, {}).get("bands") or _aeoi_bands(first)
+                bands = [b for b in slot.bands if not _derived(b)]
+                gsd = {str(b.index): b.gsd_m for b, name in zip(bands, names)
+                       if b.gsd_m is not None and b.gsd_m != table.get(name, {}).get("gsd")}
+                if gsd:
+                    amended[ref] = {"gsd_m": gsd}
             elif any(not _derived(b) for b in slot.bands):
                 # Temporary: bands TACO's instrument extension cannot hold yet, radar
                 # polarisations above all (instrument 1.0.0 requires a wavelength), and
@@ -272,11 +281,11 @@ def _modality(kind: SlotKind, raster: dict[str, Any], amended: dict[str, Any] | 
     if kind not in (SlotKind.RASTER, SlotKind.RASTER_SERIES):
         return None
     variables = {band.get("variable") for band in raster.get("bands", [])}
-    if amended and any(band.get("polarisation") for band in amended["bands"]):
+    if amended and any(band.get("polarisation") for band in amended.get("bands", ())):
         return Modality.SAR
     if "surface_altitude" in variables or "height_above_mean_sea_level" in variables:
         return Modality.ELEVATION
-    count = len(aeoi[1]) if aeoi else len(amended["bands"]) if amended else 0
+    count = len(aeoi[1]) if aeoi else len(amended.get("bands", ())) if amended else 0
     if count == 0:
         return None
     if (aeoi and types.get(aeoi[0][0], {}).get("type") == "hyperspectral") or count >= 50:
@@ -341,6 +350,8 @@ def decode(document: dict[str, Any]) -> MLContract:
                                       center_wavelength=record.get("center_wavelength"),
                                       full_width_half_max=record.get("bandwidth"),
                                       gsd_m=record.get("gsd")))
+                for index, value in amended_all.get(ref, {}).get("gsd_m", {}).items():
+                    bands[int(index)] = bands[int(index)].model_copy(update={"gsd_m": value})
             elif ref in amended_all:
                 bands = [Band(**band) for band in amended_all[ref]["bands"]]
             for extra in raster.get("bands", []):
