@@ -184,7 +184,7 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
                 first = instruments[ref][0]
                 table = (custom or {}).get(first, {}).get("bands") or _aeoi_bands(first)
                 bands = [b for b in slot.bands if not _derived(b)]
-                gsd = {str(b.index): b.gsd_m for b, name in zip(bands, names)
+                gsd = {str(b.index): b.gsd_m for b, name in zip(bands, names, strict=True)
                        if b.gsd_m is not None and b.gsd_m != table.get(name, {}).get("gsd")}
                 if gsd:
                     amended[ref] = {"gsd_m": gsd}
