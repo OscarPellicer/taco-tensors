@@ -269,7 +269,9 @@ class Dataset:
         self._raster_records = {}
         key = contract_key(document)
         if key is None:
-            raise ValueError(f"{self.path} declares no {' or '.join(CONTRACT_KEYS)}; "
+            wanted = ("tensor:version" if str(document.get("taco:version", "")).startswith("4.")
+                      else " or ".join(CONTRACT_KEYS))
+            raise ValueError(f"{self.path} declares no {wanted}; "
                              f"taco_tensors needs one to type its samples")
         # A catalog has one document; separate parts must all declare one contract.
         others = [] if backend.is_catalog else zip(names[1:], backend.documents[1:], strict=True)
@@ -490,7 +492,7 @@ class Dataset:
         """
         import rumi
 
-        header = self._backend.headers.get(relative_path)
+        header = self._backend.headers.get((part, relative_path))
         path = self._gdal_path(part, relative_path)
         if header is None:
             header = rumi.info(source=path).header
@@ -498,7 +500,7 @@ class Dataset:
         if bands and array.shape[-3] > bands:
             array = array[..., :bands, :, :]
         if self.masked:
-            fills = getattr(self._backend, "nodata", {}).get(relative_path) or []
+            fills = getattr(self._backend, "nodata", {}).get((part, relative_path)) or []
             mask = np.zeros(array.shape, bool)
             for step, fill in enumerate(fills):
                 if fill is None:
@@ -568,6 +570,9 @@ class Dataset:
         value = self._lookup(index, slot.field, slot=slot)
         if slot.kind not in ARRAY_FIELDS or not isinstance(value, (list, tuple)):
             return value
+        if slot.kind is SlotKind.POLYGON and value and isinstance(value[0], (list, tuple)):
+            # One ring per polygon, as TACO 4's annotation stores them: (k, 2) each.
+            return [np.asarray(ring, dtype="float64").reshape(-1, 2) for ring in value]
         array = np.asarray(value)
         if slot.kind is SlotKind.CLASS_DISTRIBUTION:
             # One number per class of the legend. If the two lengths differ,

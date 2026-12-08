@@ -18,8 +18,10 @@ plot_sample(sample)
 ```
 
 - `taco_tensors.contract`: the slot model (`MLContract`, `Slot`, `Band`, `SlotKind`,
-  `Modality`, `Task`, `ClassScheme`). The contract is read from `tensor:contract`,
-  or from `ml:contract` in containers written before that namespace.
+  `Modality`, `Task`, `ClassScheme`). In a TACO 4.0.0 container it is assembled from
+  `ml:`, `labels:` (1.3.0 `nodata` codes are the ignore index), `annotation:`,
+  `instrument:` and `tensor:` (`taco_tensors.tensor`); in older containers it is read
+  from `tensor:contract` or `ml:contract`.
 - `taco_tensors.Dataset`: rasters, masks, series, mask sets, geometry, text, audio
   and video, with `masked=`, `max_pixels=`, `read(slots=, frames=)`, and
   `SlotValue.physical` / `in_scheme`.

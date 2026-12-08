@@ -14,15 +14,19 @@ field is expected to move upstream, so it can move without rewriting data:
     have no wavelength (elevation, backscatter, NDVI). A proposed raster extension,
     named after STAC ``raster:``.
 ``tensor:annotation``
-    Per geometry column: what it holds (box, oriented box, point, polygon), its
-    format and units, the file whose pixel grid it refers to, and the columns
-    holding its labels and per-object counts. A proposed annotation extension.
+    Per geometry column, what upstream's ``annotation:`` (1.0.0) does not hold: the
+    column of per-query object counts, and, for polygons, the columns saying which
+    rings were reversed or reopened to make them clockwise and open, so the
+    release's vertex order comes back exactly. A geometry in units other than
+    pixels (metres in a CRS) has no place in ``annotation:`` yet and is described
+    here in full.
 ``tensor:instrument``
     Per file whose bands no ``instrument:`` record can describe: radar
     polarisations, nominal bands of a rendered picture, per-band GSD.
 ``tensor:labels``
-    Per labelled file or column: codes that mark "no ground truth here"
-    (``no_data``), and a shared legend (``class_scheme`` + ``class_map``).
+    Per labelled file or column: our shared legend (``class_scheme`` +
+    ``class_map``). Codes without ground truth are ``nodata`` classes of
+    ``labels:`` (1.3.0), and a publisher's standard legend is ``labels:legends``.
 ``tensor:policy``
     Training policy, ours only: slot names, classes a benchmark protocol excludes,
     approximate DN to physical mappings, per-target task and per-record task
@@ -51,7 +55,13 @@ _FILE_KINDS = (SlotKind.RASTER, SlotKind.RASTER_SERIES, SlotKind.MASK, SlotKind.
                SlotKind.MASK_SET, SlotKind.INSTANCE_ID)
 _MASK_KINDS = (SlotKind.MASK, SlotKind.MASK_SERIES, SlotKind.MASK_SET, SlotKind.INSTANCE_ID)
 _GEOMETRY = {SlotKind.BBOX_2D: "xyxy", SlotKind.BBOX_OBB: "cxcywha", SlotKind.POINT_2D: "xy",
-             SlotKind.POLYGON: "xy-rings"}
+             SlotKind.POLYGON: "polygon"}
+#: upstream annotation format -> the kind it is read as
+_FORMATS = {"xyxy": SlotKind.BBOX_2D, "xywh": SlotKind.BBOX_2D, "cxcywh": SlotKind.BBOX_2D,
+            "cxcywha": SlotKind.BBOX_OBB, "xyxyxyxy": SlotKind.BBOX_OBB, "xy": SlotKind.POINT_2D,
+            "polygon": SlotKind.POLYGON, "xy-rings": SlotKind.POLYGON}
+#: Name given to an ignored code that the slot's classes do not name.
+_UNNAMED_NODATA = "unlabelled"
 _TEXT = (SlotKind.TEXT, SlotKind.TEXT_SEQUENCE)
 _VIDEO = (".mp4", ".webm", ".mov", ".avi", ".mkv")
 _AUDIO = (".wav", ".flac", ".mp3", ".ogg")
@@ -77,14 +87,83 @@ def _clean(record: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in record.items() if value not in (None, [], {})}
 
 
+def legend_codes(slot: Slot) -> dict[int, tuple[str, str | None, bool]]:
+    """The slot's classes as ``labels:`` codes, ``ignore_index`` marked ``nodata``.
+
+    An ignored code the classes do not name (255 beside classes 0..k) is added,
+    as ``labels:`` needs every code it marks to be a class.
+    """
+    descriptions = slot.class_descriptions or []
+    codes = {i: (name, descriptions[i] if i < len(descriptions) else None, i == slot.ignore_index)
+             for i, name in enumerate(slot.classes or [])}
+    if slot.ignore_index is not None and slot.ignore_index not in codes:
+        names = {name for name, _, _ in codes.values()}
+        name = _UNNAMED_NODATA
+        while name in names:
+            name = f"{name}_{slot.ignore_index}"
+        codes[slot.ignore_index] = (name, None, True)
+    return codes
+
+
+def _ring_area(ring: Any) -> float:
+    """Twice the signed area, positive when the ring runs clockwise on screen (y down)."""
+    xs, ys = [float(v) for v in ring[0::2]], [float(v) for v in ring[1::2]]
+    return sum(xs[i] * ys[(i + 1) % len(xs)] - xs[(i + 1) % len(xs)] * ys[i] for i in range(len(xs)))
+
+
+def orient(rings: list[list[float]]) -> tuple[list[list[float]], list[int], list[int]]:
+    """Polygons as ``annotation:`` 1.0.0 stores them: clockwise as seen on screen,
+    without the first vertex repeated at the end.
+
+    Returns the rings, the positions of those that were reversed, and of those
+    whose repeated closing vertex was dropped; :func:`restore` undoes both.
+    Reversing keeps nothing but the order, so a ring comes back exactly.
+    """
+    out, reversed_, closed = [], [], []
+    for position, ring in enumerate(rings):
+        ring = list(ring)
+        if len(ring) % 2:
+            raise ValueError(f"polygon {position}: {len(ring)} numbers are not x, y pairs")
+        if len(ring) >= 8 and ring[:2] == ring[-2:]:
+            ring = ring[:-2]
+            closed.append(position)
+        if _ring_area(ring) < 0:
+            pairs = [ring[i:i + 2] for i in range(0, len(ring), 2)]
+            ring = [v for pair in reversed(pairs) for v in pair]
+            reversed_.append(position)
+        out.append(ring)
+    return out, reversed_, closed
+
+
+def restore(rings: list[list[float]], reversed_: list[int] | None,
+            closed: list[int] | None) -> list[list[float]]:
+    """The rings as the release gave them, from :func:`orient`'s output."""
+    out = []
+    flip, shut = set(reversed_ or ()), set(closed or ())
+    for position, ring in enumerate(rings):
+        ring = list(ring)
+        if position in flip:
+            pairs = [ring[i:i + 2] for i in range(0, len(ring), 2)]
+            ring = [v for pair in reversed(pairs) for v in pair]
+        if position in shut:
+            ring = ring + ring[:2]
+        out.append(ring)
+    return out
+
+
 @dataclass
 class Encoded:
     """A slot contract stated as TACO 4.0.0 collection keys."""
 
     inputs: list[str] = field(default_factory=list)
     targets: list[str] = field(default_factory=list)
-    labels_files: dict[str, dict[int, tuple[str, str | None]]] = field(default_factory=dict)
-    labels_columns: dict[str, dict[int, tuple[str, str | None]]] = field(default_factory=dict)
+    #: ref -> code -> (name, description, nodata), for ``labels:files`` / ``labels:columns``
+    labels_files: dict[str, dict[int, tuple[str, str | None, bool]]] = field(default_factory=dict)
+    labels_columns: dict[str, dict[int, tuple[str, str | None, bool]]] = field(default_factory=dict)
+    #: ref -> {name, version, url}, for ``labels:legends``
+    legends: dict[str, dict[str, str]] = field(default_factory=dict)
+    #: field -> {format, coordinates, file, angle, classes}, for ``annotation:columns``
+    annotation: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: file -> (AEOI instrument ids, band names), for ``instrument:files``
     instrument_files: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
     #: instruments missing from AEOI, for ``instrument:instruments``
@@ -134,15 +213,25 @@ def match_instrument(bands: list[Band], candidates: list[str], tolerance_nm: flo
 def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
            instruments: dict[str, list[str]] | None = None,
            custom: dict[str, dict[str, Any]] | None = None,
-           column_types: dict[str, str] | None = None) -> Encoded:
+           column_types: dict[str, str] | None = None,
+           legends: dict[str, dict[str, str]] | None = None,
+           geometry: dict[str, dict[str, Any]] | None = None) -> Encoded:
     """State `contract` as TACO 4.0.0 keys plus the ``tensor:`` remainder.
 
     `where` maps each slot name to its new reference: a structure declaration or a
     qualified column (``ds:question``, ``sample/rumi:ds:date``). Column pointers
     (``time_field`` and the like) are mapped with the same table, keyed by the old
     reference. `axes` gives ``byx`` or ``tbyx`` for each raster file. `instruments`
-    lists the AEOI instruments a file's bands may come from.
+    lists the AEOI instruments a file's bands may come from. `legends` names the
+    publisher's standard legend of a labelled file or column (``labels:legends``).
+    `geometry` adds, per geometry slot name, what ``annotation:`` needs and the
+    contract does not say: ``file`` (else the one fixed raster input), ``angle``
+    (required for oriented boxes), ``classes``, and the ``reversed`` and ``closed``
+    columns :func:`orient` fills for polygons.
     """
+    geometry = geometry or {}
+    fixed = [where[s.name] for s in contract.inputs
+             if s.path is not None and s.kind is SlotKind.RASTER and "*" not in where[s.name]]
     instruments = instruments or {}
     out = Encoded()
     raster: dict[str, Any] = {}
@@ -199,17 +288,33 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
                     for b in slot.bands if not _derived(b)]}
 
         if slot.kind in _GEOMETRY:
-            annotation[ref] = _clean({
-                "geometry": slot.kind.value, "format": _GEOMETRY[slot.kind],
-                "units": slot.units or "pixel", "counts": where.get(slot.counts_field or "", slot.counts_field)})
+            extra = geometry.get(slot.name, {})
+            counts = where.get(slot.counts_field or "", slot.counts_field)
+            if slot.units in (None, "pixel", "pixels", "normalized"):
+                file = extra.get("file") or (fixed[0] if len(fixed) == 1 else None)
+                if file is None:
+                    raise ValueError(f"slot {slot.name!r}: say which file its pixels belong to "
+                                     f"(geometry={{{slot.name!r}: {{'file': ...}}}})")
+                if slot.kind is SlotKind.BBOX_OBB and "angle" not in extra:
+                    raise ValueError(f"slot {slot.name!r}: an oriented box needs its angle convention")
+                out.annotation[ref.split(":", 1)[1] if ref.count(":") > 1 else ref] = _clean({
+                    "format": _GEOMETRY[slot.kind],
+                    "coordinates": "normalized" if slot.units == "normalized" else "pixel",
+                    "file": file, "angle": extra.get("angle"), "classes": extra.get("classes")})
+                # Per-polygon vertex counts are the ring lengths themselves now.
+                record = _clean({"counts": None if slot.kind is SlotKind.POLYGON else counts,
+                                 "reversed": extra.get("reversed"), "closed": extra.get("closed")})
+            else:
+                record = _clean({"geometry": slot.kind.value, "format": _GEOMETRY[slot.kind],
+                                 "units": slot.units, "counts": counts})
+            if record:
+                annotation[ref] = record
 
         if slot.classes is not None:
-            descriptions = slot.class_descriptions or []
-            legend = {i: (name, descriptions[i] if i < len(descriptions) else None)
-                      for i, name in enumerate(slot.classes)}
-            (out.labels_files if is_file else out.labels_columns)[ref] = legend
-            marker = _clean({"no_data": [slot.ignore_index] if slot.ignore_index is not None else None,
-                             "class_scheme": slot.class_scheme, "class_map": slot.class_map})
+            (out.labels_files if is_file else out.labels_columns)[ref] = legend_codes(slot)
+            if slot.name in (legends or {}):
+                out.legends[ref] = legends[slot.name]
+            marker = _clean({"class_scheme": slot.class_scheme, "class_map": slot.class_map})
             if marker:
                 labels[ref] = marker
         if slot.ignore_classes:
@@ -245,11 +350,12 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
 def _document(encoded: Encoded, column_types: dict[str, str]) -> dict[str, Any]:
     """The collection keys `encoded` produces, as they read back from COLLECTION.json."""
     def legend(table):
-        return {ref: {str(code): _clean({"name": name, "description": description})
-                      for code, (name, description) in codes.items()} for ref, codes in table.items()}
+        return {ref: {str(code): _clean({"name": name, "description": description, "nodata": nodata or None})
+                      for code, (name, description, nodata) in codes.items()} for ref, codes in table.items()}
     doc: dict[str, Any] = {"ml:inputs": encoded.inputs, "ml:targets": encoded.targets,
                            "labels:files": legend(encoded.labels_files),
                            "labels:columns": legend(encoded.labels_columns),
+                           "annotation:columns": encoded.annotation,
                            "instrument:files": {ref: {"instruments": ids, "bands": names}
                                                 for ref, (ids, names) in encoded.instrument_files.items()},
                            "instrument:instruments": {
@@ -304,8 +410,11 @@ def _kind(ref: str, is_file: bool, document: dict[str, Any], raster: dict[str, A
         if ref in document.get("labels:files", {}):
             return SlotKind.MASK_SERIES if series else SlotKind.MASK
         return SlotKind.RASTER_SERIES if series else SlotKind.RASTER
+    upstream = document.get("annotation:columns", {}).get(ref.split(":", 1)[1] if ref.count(":") > 1 else ref)
+    if upstream:
+        return _FORMATS[upstream["format"]]
     annotation = document.get("tensor:annotation", {}).get(ref)
-    if annotation:
+    if annotation and "geometry" in annotation:
         return SlotKind(annotation["geometry"])
     kind = _column_type(document, ref) or ""
     if ref in document.get("labels:columns", {}):
@@ -317,6 +426,13 @@ def _kind(ref: str, is_file: bool, document: dict[str, Any], raster: dict[str, A
     if kind.startswith("list"):
         return SlotKind.VECTOR
     return SlotKind.SCALAR
+
+
+def _geometry_units(document: dict[str, Any], ref: str) -> str | None:
+    upstream = document.get("annotation:columns", {}).get(ref.split(":", 1)[1] if ref.count(":") > 1 else ref)
+    if upstream:
+        return "normalized" if upstream["coordinates"] == "normalized" else None
+    return document.get("tensor:annotation", {}).get(ref, {}).get("units")
 
 
 def _float(value: Any) -> float | None:
@@ -364,14 +480,22 @@ def decode(document: dict[str, Any]) -> MLContract:
                     **({"gsd_m": extra["gsd_m"]} if "gsd_m" in extra else {})})
             legend = (document.get("labels:files", {}) if is_file else document.get("labels:columns", {})).get(ref)
             classes = descriptions = None
-            if legend:
-                codes = sorted(legend, key=int)
-                classes = [legend[code]["name"] for code in codes]
-                described = [legend[code].get("description") for code in codes]
-                descriptions = described if any(described) else None
             marker = labels_all.get(ref, {})
-            no_data = marker.get("no_data") or []
-            modality = (Modality(policy.pop("modality")) if "modality" in policy
+            no_data = list(marker.get("no_data") or [])     # containers written before labels 1.3.0
+            if legend:
+                codes = sorted(int(code) for code in legend)
+                no_data += [code for code in codes if legend[str(code)].get("nodata")]
+                # Classes are positional, 0..k-1; a nodata code past them (255) is
+                # only the ignore index.
+                prefix = [code for position, code in enumerate(codes) if code == position]
+                named = prefix + [code for code in codes[len(prefix):] if not legend[str(code)].get("nodata")]
+                classes = [legend[str(code)]["name"] for code in named]
+                described = [legend[str(code)].get("description") for code in named]
+                descriptions = described if any(described) else None
+            ignored = list(policy.pop("ignore_classes", None) or [])
+            ignored += [code for code in no_data[1:] if code not in ignored]
+            override = policy.pop("modality", ...)
+            modality = ((None if override is None else Modality(override)) if override is not ...
                         else _modality(kind, raster, amended_all.get(ref), aeoi, aeoi_records))
             structure_name = policy.pop("structure", "series" if kind is SlotKind.RASTER_SERIES else "single")
             slots[role].append(Slot(
@@ -385,11 +509,11 @@ def decode(document: dict[str, Any]) -> MLContract:
                 approx_scale_offset=policy.pop("approx_scale_offset", None),
                 processing_level=(ProcessingLevel(raster["processing_level"])
                                   if "processing_level" in raster else None),
-                units=raster.get("units"), nodata=_float(raster.get("nodata")),
+                units=raster.get("units") or _geometry_units(document, ref), nodata=_float(raster.get("nodata")),
                 classes=classes, class_descriptions=descriptions,
                 class_scheme=marker.get("class_scheme"), class_map=marker.get("class_map"),
                 ignore_index=no_data[0] if no_data else None,
-                ignore_classes=policy.pop("ignore_classes", None),
+                ignore_classes=ignored or None,
                 counts_field=document.get("tensor:annotation", {}).get(ref, {}).get("counts"),
                 optional="*[0," in ref,
                 **{key: policy.pop(key) for key in ("time_field", "task_field", "members_field",
@@ -402,4 +526,5 @@ def is_tensor(document: dict[str, Any]) -> bool:
     return "tensor:version" in document
 
 
-__all__ = ["KEYS", "VERSION", "Encoded", "decode", "encode", "is_tensor", "match_instrument"]
+__all__ = ["KEYS", "VERSION", "Encoded", "decode", "encode", "is_tensor", "legend_codes", "match_instrument",
+           "orient", "restore"]

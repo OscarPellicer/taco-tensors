@@ -1,4 +1,4 @@
-"""What `taco_tensors.Dataset` makes of each kind of slot, on small real archives."""
+"""What `taco_tensors.Dataset` makes of each kind of slot, on small TACO 4.0.0 archives."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import taco
+from fixtures4 import collection, sample, tif, write
 from pydantic import BaseModel
 
 from taco_tensors import Dataset
@@ -19,32 +20,13 @@ from taco_tensors.dataset import _wave
 rasterio = pytest.importorskip("rasterio")
 
 
-def _tif(path: Path, array: np.ndarray, *, nodata: float | None = None) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    bands, height, width = array.shape
-    with rasterio.open(path, "w", driver="GTiff", width=width, height=height, count=bands,
-                       dtype=array.dtype, nodata=nodata, crs="EPSG:4326",
-                       transform=rasterio.transform.from_origin(0, height, 1, 1)) as sink:
-        sink.write(array)
-    return path
-
-
 def _archive(path: Path, structure: list[str], contract: dict, samples: list[taco.Sample],
-             *levels: taco.Level) -> Path:
-    collection = taco.Collection(
-        contract=taco.Contract(structure=structure, metadata=taco.MetadataSchema(*levels)),
-        id="reading", dataset_version="1.0.0", description="Fixture for taco_tensors reading",
-        licenses=["CC-BY-4.0"], providers=[{"name": "Asterisk Labs", "roles": ["producer"]}],
-        metadata=taco.CollectionMetadata.from_flat({"ml:contract": contract}),
-    )
-    with taco.open_writer(collection, path) as writer:
-        writer.extend(samples)
-        writer.run()
-    return path
+             levels: dict[str, type] | None = None, **options) -> Path:
+    return write(path, collection(contract, structure, levels, **options), samples)
 
 
 class Boxes(BaseModel):
-    boxes: list[float]
+    boxes: list[list[float]]
     per_query: list[int]
 
 
@@ -62,36 +44,39 @@ def test_names_print_as_they_are_stored() -> None:
 
 
 def test_boxes_come_back_one_per_row_and_their_counts_must_add_up(tmp_path: Path) -> None:
-    image = _tif(tmp_path / "src" / "image.tif", np.zeros((1, 4, 4), "uint8"))
+    image = tif(tmp_path / "src" / "image.tif", np.zeros((1, 4, 4), "uint8"))
     contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"}],
                 "targets": [{"name": "boxes", "kind": "bbox_2d", "field": "boxes",
                              "counts_field": "per_query"}]}
 
     def build(name: str, counts: list[int]) -> Dataset:
-        sample = taco.Sample(metadata=taco.Metadata(ml=Boxes(boxes=[0, 0, 1, 1, 2, 2, 3, 3],
-                                                             per_query=counts)),
-                             assets=[taco.Asset(image, path="image.tif")])
-        return Dataset(_archive(tmp_path / name, ["image.tif"], contract, [sample],
-                                taco.Level("sample", ml=Boxes)))
+        row = sample(0, {"image.tif": image}, model=Boxes(boxes=[[0, 0, 1, 1], [2, 2, 3, 3]], per_query=counts))
+        return Dataset(_archive(tmp_path / name, ["image.tif"], contract, [row], {"samples": Boxes}))
 
-    value = build("good.zip", [1, 1])[0]["boxes"]
+    good = build("good.zip", [1, 1])
+    value = good[0]["boxes"]
     assert value.array.shape == (2, 4)
     assert value.counts == [1, 1]
+    # The boxes are declared through upstream's annotation extension.
+    assert good.collection["annotation:columns"]["ds:boxes"] == {
+        "format": "xyxy", "coordinates": "pixel", "file": "image.tif"}
     with pytest.raises(ValueError, match="adds up to 3"):
         build("bad.zip", [1, 2])[0]
 
 
 def test_masked_hides_nodata_and_ignored_labels(tmp_path: Path) -> None:
-    image = _tif(tmp_path / "src" / "image.tif", np.array([[[0, 5], [6, 7]]], "uint16"))
-    label = _tif(tmp_path / "src" / "label.tif", np.array([[[1, 255], [0, 1]]], "uint8"))
+    image = tif(tmp_path / "src" / "image.tif", np.array([[[0, 5], [6, 7]]], "uint16"))
+    label = tif(tmp_path / "src" / "label.tif", np.array([[[1, 255], [0, 1]]], "uint8"))
     contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif", "nodata": 0}],
                 "targets": [{"name": "label", "kind": "mask", "path": "label.tif",
                              "classes": ["a", "b"], "ignore_index": 255}]}
-    sample = taco.Sample(assets=[taco.Asset(image, path="image.tif"),
-                                 taco.Asset(label, path="label.tif")])
-    path = _archive(tmp_path / "x.zip", ["image.tif", "label.tif"], contract, [sample],
-                    taco.Level("sample"))
-    masked = Dataset(path, masked=True)[0]
+    path = _archive(tmp_path / "x.zip", ["image.tif", "label.tif"], contract,
+                    [sample(0, {"image.tif": image, "label.tif": label})])
+    dataset = Dataset(path, masked=True)
+    # The ignore index is a `nodata` code of labels 1.3.0, named since 255 is no class.
+    assert dataset.collection["labels:files"]["label.tif"]["255"] == {"name": "unlabelled", "nodata": True}
+    assert dataset.contract.targets[0].classes == ["a", "b"]
+    masked = dataset[0]
     assert masked["image"].valid.tolist() == [[[False, True], [True, True]]]
     assert masked["label"].valid.tolist() == [[True, False], [True, True]]
     assert not np.ma.isMaskedArray(Dataset(path)[0]["image"].array)
@@ -99,12 +84,11 @@ def test_masked_hides_nodata_and_ignored_labels(tmp_path: Path) -> None:
 
 def test_physical_values_leave_nodata_out(tmp_path: Path) -> None:
     # The sentinel scaled is a plausible-looking value (-3.2768), so it must not survive.
-    image = _tif(tmp_path / "src" / "image.tif", np.array([[[-32768, 100], [200, 300]]], "int16"))
+    image = tif(tmp_path / "src" / "image.tif", np.array([[[-32768, 100], [200, 300]]], "int16"))
     contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif",
                             "calibration": "scaled", "scale_factor": 1e-4, "nodata": -32768}],
                 "targets": []}
-    sample = taco.Sample(assets=[taco.Asset(image, path="image.tif")])
-    path = _archive(tmp_path / "x.zip", ["image.tif"], contract, [sample], taco.Level("sample"))
+    path = _archive(tmp_path / "x.zip", ["image.tif"], contract, [sample(0, {"image.tif": image})])
     plain = Dataset(path)[0]["image"].physical
     assert not np.ma.isMaskedArray(plain)
     assert np.isnan(plain[0, 0, 0])
@@ -116,18 +100,16 @@ def test_physical_values_leave_nodata_out(tmp_path: Path) -> None:
 
 def test_band_nodata_is_masked_on_its_own_band(tmp_path: Path) -> None:
     # As geonrw declares its elevation target: -9999 on the band, none on the slot.
-    elevation = _tif(tmp_path / "src" / "dem.tif", np.array([[[-9999, 50], [60, 70]]], "float32"))
-    image = _tif(tmp_path / "src" / "image.tif",
-                 np.array([[[0, 1], [2, 3]], [[0, 5], [5, 0]]], "uint16"))
+    elevation = tif(tmp_path / "src" / "dem.tif", np.array([[[-9999, 50], [60, 70]]], "float32"))
+    image = tif(tmp_path / "src" / "image.tif",
+                np.array([[[0, 1], [2, 3]], [[0, 5], [5, 0]]], "uint16"))
     contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif", "nodata": 3,
                             "bands": [{"index": 0}, {"index": 1, "nodata": 5}]}],
                 "targets": [{"name": "elevation", "kind": "raster", "path": "dem.tif",
                              "calibration": "physical", "units": "m",
                              "bands": [{"index": 0, "nodata": -9999}]}]}
-    sample = taco.Sample(assets=[taco.Asset(image, path="image.tif"),
-                                 taco.Asset(elevation, path="dem.tif")])
-    path = _archive(tmp_path / "x.zip", ["image.tif", "dem.tif"], contract, [sample],
-                    taco.Level("sample"))
+    path = _archive(tmp_path / "x.zip", ["image.tif", "dem.tif"], contract,
+                    [sample(0, {"image.tif": image, "dem.tif": elevation})])
     masked = Dataset(path, masked=True)[0]
     assert masked["elevation"].valid.tolist() == [[[False, True], [True, True]]]
     assert masked["elevation"].physical.compressed().tolist() == [50, 60, 70]
@@ -141,65 +123,103 @@ def test_band_nodata_is_masked_on_its_own_band(tmp_path: Path) -> None:
 
 
 def test_masked_hides_ignored_classes_beside_the_ignore_index(tmp_path: Path) -> None:
-    label = _tif(tmp_path / "src" / "label.tif", np.array([[[0, 1], [2, 3]]], "uint8"))
+    label = tif(tmp_path / "src" / "label.tif", np.array([[[0, 1], [2, 3]]], "uint8"))
     contract = {"inputs": [],
                 "targets": [{"name": "label", "kind": "mask", "path": "label.tif",
                              "classes": ["unlabelled", "a", "unused", "b"],
                              "ignore_index": 0, "ignore_classes": [2]}]}
-    sample = taco.Sample(assets=[taco.Asset(label, path="label.tif")])
-    path = _archive(tmp_path / "x.zip", ["label.tif"], contract, [sample], taco.Level("sample"))
-    assert Dataset(path, masked=True)[0]["label"].valid.tolist() == [[False, True], [False, True]]
+    path = _archive(tmp_path / "x.zip", ["label.tif"], contract, [sample(0, {"label.tif": label})])
+    dataset = Dataset(path, masked=True)
+    # Code 0 has no ground truth (labels nodata); code 2 is left out by our policy only.
+    codes = dataset.collection["labels:files"]["label.tif"]
+    assert codes["0"].get("nodata") is True
+    assert "nodata" not in codes["2"]
+    assert dataset[0]["label"].valid.tolist() == [[False, True], [False, True]]
 
 
-def test_a_series_stacked_in_one_file_is_cut_by_its_frame_count(tmp_path: Path) -> None:
-    stack = np.arange(6 * 2 * 2, dtype="uint8").reshape(6, 2, 2)      # 3 frames x 2 bands
-    series = _tif(tmp_path / "src" / "series.tif", stack)
-    contract = {"inputs": [{"name": "series", "kind": "raster_series", "path": "series.tif",
-                            "frames_field": "frames",
-                            "bands": [{"index": 0}, {"index": 1}]}]}
-    sample = taco.Sample(metadata=taco.Metadata(ml=Frames(frames=3)),
-                         assets=[taco.Asset(series, path="series.tif")])
-    path = _archive(tmp_path / "x.zip", ["series.tif"], contract, [sample],
-                    taco.Level("sample", ml=Frames))
+def test_several_nodata_codes_are_all_ignored(tmp_path: Path) -> None:
+    from taco.extensions.collection.labels import Label, Labels
+    from taco.extensions.collection.ml import ML
+
+    label = tif(tmp_path / "src" / "label.tif", np.array([[[0, 1], [2, 255]]], "uint8"))
+    codes = {0: Label("water"), 1: Label("land"), 2: Label("cloud", nodata=True), 255: Label("fill", nodata=True)}
+    declared = taco.Collection(contract=taco.Contract(structure=["label.tif"]), id="codes", description="Codes",
+                               licenses=["MIT"], providers=["me"], ml=ML(targets=["label.tif"]),
+                               labels=Labels(files={"label.tif": codes}), tensor={"version": "0.1.0"})
+    dataset = Dataset(write(tmp_path / "x.zip", declared, [sample(0, {"label.tif": label})]), masked=True)
+    slot = dataset.contract.targets[0]
+    # Classes stay positional: 2 is named, and ignored; 255 lies past them.
+    assert (slot.classes, slot.ignore_index, slot.ignore_classes) == (["water", "land", "cloud"], 2, [255])
+    assert dataset[0]["label"].valid.tolist() == [[True, True], [False, False]]
+
+
+def _cube(path: Path, array: np.ndarray, times: list[str]) -> Path:
+    rumi = pytest.importorskip("rumi")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frames = rumi.frames(np.ascontiguousarray(array), "t b (row h) (col w) -> row col (t b h w)", tile_size=512)
+    for frame in frames:
+        graph = rumi.geozl.graph(frame.data, "delta_1d>sparse", planes=array.shape[0] * array.shape[1])
+        frame.compressed = rumi.geozl.compress(frame.data, graph=graph)
+    rumi.write(str(path), frames, bands=[f"b{i}" for i in range(array.shape[1])], time=times)
+    return path
+
+
+def test_a_series_stacked_in_one_rumi_cube_comes_back_frame_by_frame(tmp_path: Path) -> None:
+    # A TACO 4 series is one Rumi Cube, (T, B, H, W); a GeoTIFF stacked on its band
+    # axis and cut by a frame-count column is the 3.0.0 layout.
+    stack = np.arange(3 * 2 * 2 * 2, dtype="uint8").reshape(3, 2, 2, 2)      # 3 frames x 2 bands
+    cube = _cube(tmp_path / "src" / "series.rumi", stack, ["2020-01-01", "2020-02-01", "2020-03-01"])
+    contract = {"inputs": [{"name": "series", "kind": "raster_series", "path": "rumi/series.rumi",
+                            "structure": "series", "bands": [{"index": 0}, {"index": 1}]}]}
+    path = write(tmp_path / "x.zip", collection(contract, ["rumi/series.rumi"]),
+                 [sample(0, {"rumi/series.rumi": cube})])
     array = Dataset(path)[0]["series"].array
     assert array.shape == (3, 2, 2, 2)
-    assert array[2, 1].tolist() == stack[5].tolist()
+    assert array[2, 1].tolist() == stack[2, 1].tolist()
+
+
+def _frames(tmp_path: Path) -> list[taco.Asset]:
+    return [taco.Asset(tif(tmp_path / "src" / f"t{i}.tif", np.full((1, 2, 2), i, "uint8")),
+                       path=f"s2/t{i}.tif", metadata=taco.Metadata(ds=Date(date=f"2020-{i + 1:02d}-01")))
+            for i in range(12)]
+
+
+SERIES = {"inputs": [{"name": "s2", "kind": "raster_series", "path": "s2/t*[1,12].tif",
+                      "structure": "series", "time_field": "sample/s2:ds:date"}]}
 
 
 def test_per_frame_dates_follow_the_frame_numbers(tmp_path: Path) -> None:
-    # Twelve frames, so the stored rows (t0, t1, t10, t11, t2, ...) and the frame
+    # Twelve frames, so name order (t0, t1, t10, t11, t2, ...) and the frame
     # numbers disagree about the order.
-    frames = [taco.Asset(_tif(tmp_path / "src" / f"t{i}.tif", np.full((1, 2, 2), i, "uint8")),
-                         path=f"s2/t{i}.tif", metadata=taco.Metadata(ml=Date(date=f"2020-{i + 1:02d}-01")))
-              for i in range(12)]
-    contract = {"inputs": [{"name": "s2", "kind": "raster_series", "path": "s2/t*[1,12].tif",
-                            "structure": "series", "time_field": "children/s2:date"}]}
-    sample = taco.Sample(assets=frames)
-    path = _archive(tmp_path / "x.zip", ["s2/t*[1,12].tif"], contract, [sample],
-                    taco.Level("sample"), taco.Level("children/s2", ml=Date))
+    path = _archive(tmp_path / "x.zip", ["s2/t*[1,12].tif"], SERIES, [sample(0, _frames(tmp_path))],
+                    {"sample/s2": Date})
     value = Dataset(path)[0]["s2"]
     assert [int(frame[0, 0, 0]) for frame in value.array] == list(range(12))
     assert value.times == [f"2020-{i + 1:02d}-01" for i in range(12)]
 
 
+def _two_slot_samples(root: Path, offset: int = 0) -> list[taco.Sample]:
+    out = []
+    for index in range(3):
+        value = offset + index
+        image = tif(root / f"image{value}.tif", np.full((2, 3, 3), value, "uint8"))
+        frames = [taco.Asset(tif(root / f"t{value}_{i}.tif", np.full((1, 2, 2), 100 + value, "uint8")),
+                             path=f"s2/t{i}.tif") for i in range(index + 1)]
+        out.append(sample(value, [taco.Asset(image, path="image.tif"), *frames]))
+    return out
+
+
+TWO_SLOTS = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"},
+                        {"name": "s2", "kind": "raster_series", "path": "s2/t*[1,3].tif",
+                         "structure": "series"}]}
+
+
 def test_a_folder_container_reads_like_its_zip(tmp_path: Path) -> None:
     # The same samples written as ZIP and as FOLDER decode to the same arrays: a
     # folder's payload is DATA/<relative_path> itself, with no byte range to seek.
-    def samples(root: Path) -> list[taco.Sample]:
-        out = []
-        for index in range(3):
-            image = _tif(root / f"image{index}.tif", np.full((2, 3, 3), index, "uint8"))
-            frames = [taco.Asset(_tif(root / f"t{index}_{i}.tif", np.full((1, 2, 2), 10 * index + i, "uint8")),
-                                 path=f"s2/t{i}.tif") for i in range(index + 1)]
-            out.append(taco.Sample(assets=[taco.Asset(image, path="image.tif"), *frames]))
-        return out
-    contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"},
-                           {"name": "s2", "kind": "raster_series", "path": "s2/t*[1,3].tif",
-                            "structure": "series"}]}
     structure = ["image.tif", "s2/t*[1,3].tif"]
-    levels = (taco.Level("sample"), taco.Level("children"), taco.Level("children/s2"))
-    zipped = Dataset(_archive(tmp_path / "x.zip", structure, contract, samples(tmp_path / "a"), *levels))
-    folder = Dataset(_archive(tmp_path / "x", structure, contract, samples(tmp_path / "b"), *levels))
+    zipped = Dataset(_archive(tmp_path / "x.zip", structure, TWO_SLOTS, _two_slot_samples(tmp_path / "a")))
+    folder = Dataset(_archive(tmp_path / "x", structure, TWO_SLOTS, _two_slot_samples(tmp_path / "b")))
     assert Path(folder.path).is_dir()
     assert len(folder) == len(zipped) == 3
     for index in range(3):
@@ -213,25 +233,11 @@ def test_a_tacocat_reads_like_its_partitions(tmp_path: Path) -> None:
     # Two partitions consolidated into `.tacocat/`: opening the catalog, or the
     # dataset directory holding it, gives the same samples in partition order as
     # the list of archives, series frames included.
-    contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"},
-                           {"name": "s2", "kind": "raster_series", "path": "s2/t*[1,3].tif",
-                            "structure": "series"}]}
     structure = ["image.tif", "s2/t*[1,3].tif"]
-    levels = (taco.Level("sample"), taco.Level("children"), taco.Level("children/s2"))
     root = tmp_path / "ds"
-    parts = []
-    for part in range(2):
-        samples = []
-        for index in range(3):
-            value = 10 * part + index
-            image = _tif(tmp_path / "src" / f"i{value}.tif", np.full((1, 2, 2), value, "uint8"))
-            frames = [taco.Asset(_tif(tmp_path / "src" / f"t{value}_{i}.tif",
-                                      np.full((1, 2, 2), 100 + value, "uint8")), path=f"s2/t{i}.tif")
-                      for i in range(index + 1)]
-            samples.append(taco.Sample(assets=[taco.Asset(image, path="image.tif"), *frames]))
-        root.mkdir(exist_ok=True)
-        parts.append(_archive(root / f"x.{part:04d}.zip", structure, contract, samples, *levels))
-    catalog = taco.consolidate(parts)
+    parts = [_archive(root / f"x.{part:04d}.zip", structure, TWO_SLOTS,
+                      _two_slot_samples(tmp_path / "src", 10 * part)) for part in range(2)]
+    catalog = taco.consolidate([str(part) for part in parts])
     listed = Dataset(parts)
     for opened in (Dataset(catalog), Dataset(root)):
         assert len(opened) == len(listed) == 6
@@ -240,30 +246,28 @@ def test_a_tacocat_reads_like_its_partitions(tmp_path: Path) -> None:
                 assert np.array_equal(np.asarray(opened[index][name].array),
                                       np.asarray(listed[index][name].array))
     assert [int(Dataset(root)[i]["image"].array[0, 0, 0]) for i in range(6)] == [0, 1, 2, 10, 11, 12]
+    assert [len(Dataset(root)[i]["s2"].array) for i in range(6)] == [1, 2, 3, 1, 2, 3]
 
 
 def test_a_reference_names_a_level_only_when_it_is_one(tmp_path: Path) -> None:
-    image = _tif(tmp_path / "src" / "image.tif", np.zeros((1, 2, 2), "uint8"))
+    image = tif(tmp_path / "src" / "image.tif", np.zeros((1, 2, 2), "uint8"))
     contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"}],
-                "targets": [{"name": "frames", "kind": "scalar", "field": "sample:frames"}]}
-    sample = taco.Sample(metadata=taco.Metadata(ml=Frames(frames=7)),
-                         assets=[taco.Asset(image, path="image.tif")])
-    dataset = Dataset(_archive(tmp_path / "x.zip", ["image.tif"], contract, [sample],
-                               taco.Level("sample", ml=Frames)))
+                "targets": [{"name": "frames", "kind": "scalar", "field": "frames"}]}
+    path = _archive(tmp_path / "x.zip", ["image.tif"], contract,
+                    [sample(0, {"image.tif": image}, model=Frames(frames=7))], {"samples": Frames})
+    dataset = Dataset(path)
     assert dataset[0]["frames"].array == 7
-    # `ml:frames` is a column name with a namespace, not a level called `ml`.
-    assert dataset.lookup(0, "ml:frames") == dataset.lookup(0, "frames") == 7
+    # `ds:frames` is a column name with a namespace, not a level called `ds`.
+    assert dataset.lookup(0, "ds:frames") == dataset.lookup(0, "frames") == dataset.lookup(0, "samples:ds:frames") == 7
     assert dataset.column("frames").to_pylist() == [7]
 
 
 def test_read_decodes_only_the_slots_asked_for(tmp_path: Path) -> None:
-    image = _tif(tmp_path / "src" / "image.tif", np.zeros((1, 2, 2), "uint8"))
+    image = tif(tmp_path / "src" / "image.tif", np.zeros((1, 2, 2), "uint8"))
     contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"}],
                 "targets": [{"name": "frames", "kind": "scalar", "field": "frames"}]}
-    sample = taco.Sample(metadata=taco.Metadata(ml=Frames(frames=7)),
-                         assets=[taco.Asset(image, path="image.tif")])
-    dataset = Dataset(_archive(tmp_path / "x.zip", ["image.tif"], contract, [sample],
-                               taco.Level("sample", ml=Frames)))
+    dataset = Dataset(_archive(tmp_path / "x.zip", ["image.tif"], contract,
+                               [sample(0, {"image.tif": image}, model=Frames(frames=7))], {"samples": Frames}))
     assert set(dataset.read(0, ["frames"])) == {"frames"}
     with pytest.raises(KeyError, match="no slot"):
         dataset.read(0, ["nothing"])
@@ -285,30 +289,22 @@ def test_wave_files_decode_to_channels_and_a_sample_rate() -> None:
 
 
 def test_a_large_raster_is_read_smaller_only_when_nothing_depends_on_its_size(tmp_path: Path) -> None:
-    image = _tif(tmp_path / "src" / "image.tif", np.arange(64, dtype="uint8").reshape(1, 8, 8))
+    image = tif(tmp_path / "src" / "image.tif", np.arange(64, dtype="uint8").reshape(1, 8, 8))
     alone = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"}]}
-    sample = taco.Sample(assets=[taco.Asset(image, path="image.tif")])
-    path = _archive(tmp_path / "x.zip", ["image.tif"], alone, [sample], taco.Level("sample"))
+    path = _archive(tmp_path / "x.zip", ["image.tif"], alone, [sample(0, {"image.tif": image})])
     assert Dataset(path)[0]["image"].array.shape == (1, 8, 8)
     assert Dataset(path, max_pixels=16)[0]["image"].array.shape == (1, 4, 4)
 
     boxed = dict(alone, targets=[{"name": "boxes", "kind": "bbox_2d", "field": "boxes"}])
-    with_boxes = taco.Sample(metadata=taco.Metadata(ml=Boxes(boxes=[0, 0, 8, 8], per_query=[1])),
-                             assets=[taco.Asset(image, path="image.tif")])
-    path = _archive(tmp_path / "y.zip", ["image.tif"], boxed, [with_boxes],
-                    taco.Level("sample", ml=Boxes))
+    with_boxes = sample(0, {"image.tif": image}, model=Boxes(boxes=[[0, 0, 8, 8]], per_query=[1]))
+    path = _archive(tmp_path / "y.zip", ["image.tif"], boxed, [with_boxes], {"samples": Boxes})
     # The boxes are in the full-size picture's pixels, so it stays full size.
     assert Dataset(path, max_pixels=16)[0]["image"].array.shape == (1, 8, 8)
 
 
 def test_frames_decodes_only_the_chosen_files_of_a_series(tmp_path: Path) -> None:
-    frames = [taco.Asset(_tif(tmp_path / "src" / f"t{i}.tif", np.full((1, 2, 2), i, "uint8")),
-                         path=f"s2/t{i}.tif", metadata=taco.Metadata(ml=Date(date=f"2020-{i + 1:02d}-01")))
-              for i in range(12)]
-    contract = {"inputs": [{"name": "s2", "kind": "raster_series", "path": "s2/t*[1,12].tif",
-                            "structure": "series", "time_field": "children/s2:date"}]}
-    path = _archive(tmp_path / "x.zip", ["s2/t*[1,12].tif"], contract, [taco.Sample(assets=frames)],
-                    taco.Level("sample"), taco.Level("children/s2", ml=Date))
+    path = _archive(tmp_path / "x.zip", ["s2/t*[1,12].tif"], SERIES, [sample(0, _frames(tmp_path))],
+                    {"sample/s2": Date})
     dataset = Dataset(path)
     value = dataset.read(0, frames={"s2": [10, 3]})["s2"]
     assert [int(frame[0, 0, 0]) for frame in value.array] == [10, 3]
