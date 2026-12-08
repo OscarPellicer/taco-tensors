@@ -60,6 +60,8 @@ _GEOMETRY = {SlotKind.BBOX_2D: "xyxy", SlotKind.BBOX_OBB: "cxcywha", SlotKind.PO
 _FORMATS = {"xyxy": SlotKind.BBOX_2D, "xywh": SlotKind.BBOX_2D, "cxcywh": SlotKind.BBOX_2D,
             "cxcywha": SlotKind.BBOX_OBB, "xyxyxyxy": SlotKind.BBOX_OBB, "xy": SlotKind.POINT_2D,
             "polygon": SlotKind.POLYGON, "xy-rings": SlotKind.POLYGON}
+#: Radar polarisations the slot model's Band holds.
+_POLARISATIONS = ("VV", "VH", "HH", "HV")
 #: Name given to an ignored code that the slot's classes do not name.
 _UNNAMED_NODATA = "unlabelled"
 _TEXT = (SlotKind.TEXT, SlotKind.TEXT_SEQUENCE)
@@ -179,17 +181,24 @@ def _aeoi_bands(identifier: str) -> dict[str, dict[str, Any]]:
 
 def match_instrument(bands: list[Band], candidates: list[str], tolerance_nm: float = 15.0,
                      custom: dict[str, dict[str, Any]] | None = None) -> list[str] | None:
-    """Instrument band names for the spectral `bands` of a file, matched against the
-    first candidate instrument (AEOI, or a custom record in `custom`): by common name
-    where both carry one, else by centre wavelength. Bands with no wavelength and no
-    name (an alpha or a derived layer) are not instrument bands and are skipped; the
-    names come back in file order. None when a spectral band has no match."""
+    """Instrument band names for the spectral or radar `bands` of a file, matched
+    against the first candidate instrument (AEOI, or a custom record in `custom`): a
+    radar band by its polarisation (instrument 1.1.0), a spectral band by common name
+    where both carry one, else by centre wavelength. Bands with no wavelength, name or
+    polarisation (an alpha or a derived layer) are not instrument bands and are
+    skipped; the names come back in file order. None when a band has no match."""
     custom = custom or {}
     spectral = [b for b in bands if (b.center_wavelength is not None or b.common_name) and not b.polarisation]
-    if not spectral or not candidates or any(b.polarisation for b in bands):
+    radar = [b for b in bands if b.polarisation]
+    if not candidates or (not spectral and not radar) or (spectral and radar):
         return None
     table = custom[candidates[0]]["bands"] if candidates[0] in custom else _aeoi_bands(candidates[0])
     names = []
+    for band in radar:
+        named = [n for n, r in table.items() if r.get("polarization") == band.polarisation]
+        if len(named) != 1:
+            return None
+        names.append(named[0])
     for band in spectral:
         named = [n for n, r in table.items() if band.common_name and r.get("common_name") == band.common_name]
         if len(named) == 1:
@@ -197,7 +206,10 @@ def match_instrument(bands: list[Band], candidates: list[str], tolerance_nm: flo
             continue
         if band.center_wavelength is None:
             return None
-        name, record = min(table.items(), key=lambda item: abs(item[1]["center_wavelength"] - band.center_wavelength))
+        optical = [item for item in table.items() if "center_wavelength" in item[1]]
+        if not optical:
+            return None
+        name, record = min(optical, key=lambda item: abs(item[1]["center_wavelength"] - band.center_wavelength))
         if abs(record["center_wavelength"] - band.center_wavelength) > tolerance_nm:
             return None
         names.append(name)
@@ -389,6 +401,9 @@ def _modality(kind: SlotKind, raster: dict[str, Any], amended: dict[str, Any] | 
     variables = {band.get("variable") for band in raster.get("bands", [])}
     if amended and any(band.get("polarisation") for band in amended.get("bands", ())):
         return Modality.SAR
+    if aeoi and any("polarization" in (types.get(aeoi[0][0], {}).get("bands") or _aeoi_bands(aeoi[0][0]))[name]
+                    for name in aeoi[1]):
+        return Modality.SAR
     if "surface_altitude" in variables or "height_above_mean_sea_level" in variables:
         return Modality.ELEVATION
     count = len(aeoi[1]) if aeoi else len(amended.get("bands", ())) if amended else 0
@@ -462,9 +477,12 @@ def decode(document: dict[str, Any]) -> MLContract:
                 table = aeoi_records.get(aeoi[0][0], {}).get("bands") or _aeoi_bands(aeoi[0][0])
                 for index, name in enumerate(aeoi[1]):
                     record = table[name]
+                    radar = record.get("polarization") in _POLARISATIONS
                     bands.append(Band(index=index, common_name=record.get("common_name"),
                                       center_wavelength=record.get("center_wavelength"),
-                                      full_width_half_max=record.get("bandwidth"),
+                                      # a radar band's bandwidth is in MHz, not a width in nm
+                                      full_width_half_max=None if radar else record.get("bandwidth"),
+                                      polarisation=record["polarization"] if radar else None,
                                       gsd_m=record.get("gsd")))
                 for index, value in amended_all.get(ref, {}).get("gsd_m", {}).items():
                     bands[int(index)] = bands[int(index)].model_copy(update={"gsd_m": value})

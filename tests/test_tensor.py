@@ -102,3 +102,20 @@ def test_a_standard_legend_is_named_in_labels() -> None:
     assert encoded.legends == {"label.tif": legend}
     assert encoded.labels_files["label.tif"][255] == ("unlabelled", None, True)
     assert "tensor:labels" not in encoded.tensor
+
+
+def test_radar_bands_are_matched_to_aeoi_by_polarisation() -> None:
+    contract = MLContract.model_validate({"inputs": [{
+        "name": "sar", "kind": "raster", "path": "sar.tif", "modality": "sar",
+        "bands": [{"index": 0, "polarisation": "VV", "gsd_m": 10.0},
+                  {"index": 1, "polarisation": "VH", "gsd_m": 10.0}]}]})
+    encoded = encode(contract, where={"sar": "sar.tif"}, axes={},
+                     instruments={"sar.tif": ["CSAR_S1A", "CSAR_S1B"]})
+    assert encoded.instrument_files == {"sar.tif": (["CSAR_S1A", "CSAR_S1B"], ["VV", "VH"])}
+    # AEOI gives a radar band no pixel size, so the product's own is kept beside it.
+    assert encoded.tensor["tensor:instrument"] == {"sar.tif": {"gsd_m": {"0": 10.0, "1": 10.0}}}
+    document = {"ml:inputs": encoded.inputs, "taco:structure": ["sar.tif"], **encoded.tensor,
+                "instrument:files": {"sar.tif": {"instruments": ["CSAR_S1A", "CSAR_S1B"], "bands": ["VV", "VH"]}}}
+    slot = decode(document).inputs[0]
+    assert slot.modality.value == "sar"
+    assert [(band.polarisation, band.gsd_m) for band in slot.bands] == [("VV", 10.0), ("VH", 10.0)]
