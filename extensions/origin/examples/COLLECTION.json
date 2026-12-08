@@ -1,0 +1,22 @@
+{
+  "taco:version": "4.0.0",
+  "id": "example",
+  "description": "A release with train, tier3, hold and test splits",
+  "licenses": ["CC-BY-4.0"],
+  "providers": [{"name": "The original authors", "roles": ["producer", "licensor"]}],
+  "taco:structure": ["image.tif"],
+  "taco:metadata": {
+    "samples": {
+      "split:split": {"type": "string", "nullable": false, "description": "Partition of the sample; excluded keeps it out of every partition"},
+      "origin:split": {"type": "string", "nullable": true, "description": "The publisher's split label of the sample, verbatim; null when it equals split:split"}
+    },
+    "sample": {}
+  },
+  "taco:extensions": [
+    "https://asterisk.coop/taco/spec/extensions/split/v2.0.0/schema.json",
+    "https://raw.githubusercontent.com/OscarPellicer/taco-tensors/main/extensions/origin/v1.0.0/schema.json"
+  ],
+  "split:counts": {"train": 800, "validation": 100, "test": 95, "excluded": 0},
+  "split:strategy": "manual",
+  "origin:description": "The release has train, tier3, hold and test. tier3 joined train and hold became validation."
+}

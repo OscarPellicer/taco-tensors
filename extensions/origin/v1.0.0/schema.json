@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/OscarPellicer/taco-tensors/main/extensions/origin/v1.0.0/schema.json",
+  "title": "Origin",
+  "description": "The split label the publisher gave each sample, and how the published split became split:split.",
+  "type": "object",
+  "required": [
+    "taco:extensions",
+    "taco:metadata"
+  ],
+  "properties": {
+    "taco:extensions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "allOf": [
+        {
+          "contains": {
+            "const": "https://raw.githubusercontent.com/OscarPellicer/taco-tensors/main/extensions/origin/v1.0.0/schema.json"
+          }
+        },
+        {
+          "contains": {
+            "pattern": "^https://asterisk\\.coop/taco/spec/extensions/split/v2\\.[0-9]+\\.[0-9]+/schema\\.json$"
+          }
+        }
+      ]
+    },
+    "taco:metadata": {
+      "type": "object",
+      "required": [
+        "samples"
+      ],
+      "properties": {
+        "samples": {
+          "$ref": "#/$defs/samples"
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/level"
+      }
+    },
+    "origin:description": {
+      "type": "string",
+      "pattern": "\\S"
+    }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "origin:description"
+      ]
+    },
+    {
+      "properties": {
+        "taco:metadata": {
+          "properties": {
+            "samples": {
+              "required": [
+                "origin:split"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "propertyNames": {
+    "anyOf": [
+      {
+        "not": {
+          "pattern": "^origin:"
+        }
+      },
+      {
+        "const": "origin:description"
+      }
+    ]
+  },
+  "$defs": {
+    "samples": {
+      "type": "object",
+      "required": [
+        "split:split"
+      ],
+      "properties": {
+        "origin:split": {
+          "type": "object",
+          "required": [
+            "type",
+            "nullable",
+            "description"
+          ],
+          "properties": {
+            "type": {
+              "const": "string"
+            },
+            "nullable": {
+              "const": true
+            },
+            "description": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "propertyNames": {
+        "anyOf": [
+          {
+            "not": {
+              "pattern": "^origin:"
+            }
+          },
+          {
+            "const": "origin:split"
+          }
+        ]
+      }
+    },
+    "level": {
+      "type": "object",
+      "propertyNames": {
+        "not": {
+          "pattern": "^origin:"
+        }
+      }
+    }
+  }
+}

@@ -24,5 +24,7 @@ plot_sample(sample)
   and video, with `masked=`, `max_pixels=`, `read(slots=, frames=)`, and
   `SlotValue.physical` / `in_scheme`.
 - `taco_tensors.backend`: the only module that calls into `taco`.
+- `taco_tensors.origin`: the `origin` TACO extension, which keeps a publisher's own
+  split label beside `split:split` ([spec](extensions/origin/README.md)).
 
 Install next to TACO: `pip install -e .`. Tests: `python -m pytest tests`.
