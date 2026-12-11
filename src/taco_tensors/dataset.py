@@ -160,6 +160,17 @@ class SlotValue:
         offset = 0.0 if self.slot.scale_offset is None else self.slot.scale_offset
         stored = np.asarray(np.ma.getdata(self.array))
         values = np.array(stored, dtype="float64") * scale + offset
+        own = [(position, band) for position, band in enumerate(self.slot.bands)
+               if band.scale_factor is not None or band.scale_offset is not None]
+        if own:
+            # A band with its own scale or offset (values:files can differ per band).
+            if stored.ndim < 3 or stored.shape[-3] != len(self.slot.bands):
+                raise ValueError(f"{self.name}: bands scale differently, but the array has no band axis "
+                                 f"of {len(self.slot.bands)}")
+            for position, band in own:
+                factor = scale if band.scale_factor is None else band.scale_factor
+                shift = offset if band.scale_offset is None else band.scale_offset
+                values[..., position, :, :] = np.asarray(stored[..., position, :, :], "float64") * factor + shift
         invalid = np.ma.getmaskarray(self.array).copy() if np.ma.isMaskedArray(self.array) \
             else np.zeros(values.shape, bool)
         # The sentinel must be found in the stored values, before scaling moves it.
@@ -263,10 +274,10 @@ class Dataset:
             # A TACO 4.0.0 collection: the contract is spread over ml:, labels:,
             # instrument: and tensor:, and is assembled from them.
             self.collection = document
-            self._raster_records = document.get("tensor:raster", {})
+            self._labelled = tuple(document.get("labels:files") or ())
             self._init_contract(document, None)
             return
-        self._raster_records = {}
+        self._labelled = ()
         key = contract_key(document)
         if key is None:
             wanted = ("tensor:version" if str(document.get("taco:version", "")).startswith("4.")
@@ -499,7 +510,11 @@ class Dataset:
         array = np.asarray(rumi.read(path, header))
         if bands and array.shape[-3] > bands:
             array = array[..., :bands, :, :]
-        if self.masked:
+        # A labelled file's codes without ground truth are said by labels: (nodata
+        # classes), not by a tag its source file carried: a release may tag a code
+        # that is a class (Kuro Siwo tags 0, "invalid", in its observation mask).
+        labelled = any(relative_path == ref or relative_path.endswith("/" + ref) for ref in self._labelled)
+        if self.masked and not labelled:
             fills = getattr(self._backend, "nodata", {}).get((part, relative_path)) or []
             mask = np.zeros(array.shape, bool)
             for step, fill in enumerate(fills):

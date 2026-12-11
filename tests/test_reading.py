@@ -178,6 +178,36 @@ def test_a_series_stacked_in_one_rumi_cube_comes_back_frame_by_frame(tmp_path: P
     assert array[2, 1].tolist() == stack[2, 1].tolist()
 
 
+class _Tags(BaseModel):
+    stored_nodata: list[float | None] | None = None
+
+
+def test_a_source_tag_is_masked_except_on_a_labelled_file(tmp_path: Path) -> None:
+    # Rumi stores no nodata, so each file's source tag is the row value
+    # tensor:stored_nodata. On a labelled file the codes without ground truth are
+    # labels: nodata classes instead: Kuro Siwo tags 0 in its observation mask,
+    # where 0 is the class "invalid".
+    from pydantic import ConfigDict
+    from taco.extensions.sample.rumi import Rumi
+
+    class Row(_Tags):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+
+    stack = np.array([[[[0, 1], [2, 3]]]], "uint8")
+    image = _cube(tmp_path / "src" / "image.rumi", stack, ["2020-01-01"])
+    valid = _cube(tmp_path / "src" / "valid.rumi", stack, ["2020-01-01"])
+    contract = {"inputs": [{"name": "image", "kind": "raster", "path": "rumi/image.rumi"},
+                           {"name": "valid", "kind": "mask", "path": "rumi/valid.rumi",
+                            "classes": ["invalid", "valid", "x", "y"]}]}
+    declared = collection(contract, ["rumi/image.rumi", "rumi/valid.rumi"],
+                          extra_levels=[taco.Level("sample/rumi", rumi=Rumi(), tensor=Row)])
+    assets = [taco.Asset(local, path=f"rumi/{local.name}", metadata=taco.Metadata(tensor=Row(stored_nodata=[0.0])))
+              for local in (image, valid)]
+    dataset = Dataset(write(tmp_path / "x.zip", declared, [sample(0, assets)]), masked=True)
+    assert dataset[0]["image"].valid.tolist() == [[[False, True], [True, True]]]
+    assert dataset[0]["valid"].valid.tolist() == [[True, True], [True, True]]
+
+
 def _frames(tmp_path: Path) -> list[taco.Asset]:
     return [taco.Asset(tif(tmp_path / "src" / f"t{i}.tif", np.full((1, 2, 2), i, "uint8")),
                        path=f"s2/t{i}.tif", metadata=taco.Metadata(ds=Date(date=f"2020-{i + 1:02d}-01")))

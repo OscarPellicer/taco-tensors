@@ -1,13 +1,16 @@
-"""Small TACO 4.0.0 containers written with upstream taco, for the reader tests.
+"""Small TACO 4 containers written with upstream taco (taco-eo 0.18.0), for the reader tests.
 
 A test states its slot contract the way the slot model does (inputs, targets,
 paths, fields); :func:`collection` splits it over ``ml:``, ``labels:``,
-``annotation:`` and ``tensor:`` with :func:`taco_tensors.tensor.encode`, as a
-builder does, so the reader sees what a real container holds.
+``annotation:``, ``instrument:``, ``values:`` and ``tensor:`` with
+:func:`taco_tensors.tensor.encode`, as a builder does, so the reader sees what a
+real container holds. Every contract a test states is also checked to come back
+exactly from the document it is written as (:func:`assert_roundtrip`).
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,7 @@ import numpy as np
 import taco
 
 from taco_tensors.contract import MLContract
+from taco_tensors.tensor import decode, document
 
 NAMESPACE = "ds"
 
@@ -35,18 +39,22 @@ def collection(contract: dict[str, Any], structure: list[str], levels: dict[str,
                where: dict[str, str] | None = None, namespace: str = NAMESPACE,
                geometry: dict[str, dict[str, Any]] | None = None,
                legends: dict[str, dict[str, str]] | None = None, tensor: bool = True,
-               id: str = "reading") -> taco.Collection:
+               instruments: dict[str, list] | None = None, band_counts: dict[str, int] | None = None,
+               extra_levels: list[taco.Level] | None = None, id: str = "reading") -> taco.Collection:
     """A collection declaring `contract`. A field slot, and a bare column pointer such
     as ``counts_field``, is read from ``<namespace>:<name>`` at the ``samples`` level
     unless `where` says otherwise. With ``tensor=False`` nothing of the contract is
     written, as in a container that declares none."""
     from taco.extensions.collection.annotation import Annotation
+    from taco.extensions.collection.instrument import Instrument
     from taco.extensions.collection.labels import Label, Labels, Legend
     from taco.extensions.collection.ml import ML
+    from taco.extensions.collection.values import Values
 
     levels = levels or {}
     declared = taco.Contract(structure=structure,
-                             metadata=[taco.Level(name, **{namespace: model}) for name, model in levels.items()])
+                             metadata=[*(taco.Level(name, **{namespace: model}) for name, model in levels.items()),
+                                       *(extra_levels or ())])
     groups: dict[str, Any] = {}
     if tensor:
         parsed = MLContract.model_validate(contract)
@@ -57,7 +65,12 @@ def collection(contract: dict[str, Any], structure: list[str], levels: dict[str,
                 if pointer and ":" not in pointer:
                     refs.setdefault(pointer, f"{namespace}:{pointer}")
         types = {name: str(spec.type) for fields in declared.metadata.values() for name, spec in fields.items()}
-        encoded = taco_tensors_encode(parsed, refs, types, geometry, legends)
+        # One band per file unless the slot lists its bands or the test says otherwise.
+        counts = {refs[slot.name]: 1 for slot in (*parsed.inputs, *parsed.targets)
+                  if slot.path and not slot.bands}
+        counts.update(band_counts or {})
+        encoded = taco_tensors_encode(parsed, refs, types, geometry, legends, instruments, counts)
+        assert_roundtrip(parsed, encoded, refs, types)
         groups["ml"] = ML(inputs=encoded.inputs, targets=encoded.targets)
 
         def labels(table):
@@ -70,16 +83,58 @@ def collection(contract: dict[str, Any], structure: list[str], levels: dict[str,
                                       or None)
         if encoded.annotation:
             groups["annotation"] = Annotation(columns=encoded.annotation)
+        if encoded.instrument_files:
+            groups["instrument"] = Instrument(files=encoded.instrument_files, instruments=encoded.instrument_custom)
+        if encoded.values_files:
+            groups["values"] = Values(files=encoded.values_files)
         groups["tensor"] = {key.split(":", 1)[1]: value for key, value in encoded.tensor.items()}
     return taco.Collection(contract=declared, id=id, description="Fixture for taco_tensors reading",
                            licenses=["CC-BY-4.0"], providers=["Asterisk Labs"], **groups)
 
 
-def taco_tensors_encode(parsed, refs, types, geometry, legends):
+def taco_tensors_encode(parsed, refs, types, geometry, legends, instruments=None, band_counts=None):
     from taco_tensors.tensor import encode
 
     axes = {ref: "byx" for ref in refs.values() if ref.endswith(".rumi")}
-    return encode(parsed, where=refs, axes=axes, column_types=types, geometry=geometry, legends=legends)
+    return encode(parsed, where=refs, axes=axes, column_types=types, geometry=geometry, legends=legends,
+                  instruments=instruments, band_counts=band_counts)
+
+
+#: Slot fields decode does not read back from the collection: the CRS and the
+#: frame count are read from the payloads and the metadata.
+NOT_STORED = ("crs", "frames_field")
+
+
+def _same(a: Any, b: Any, where: str = "") -> list[str]:
+    if isinstance(a, dict) and isinstance(b, dict):
+        return [d for key in sorted(set(a) | set(b)) for d in _same(a.get(key), b.get(key), f"{where}.{key}")]
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return [f"{where}: {a!r} != {b!r}"]
+        return [d for i, (x, y) in enumerate(zip(a, b, strict=True)) for d in _same(x, y, f"{where}[{i}]")]
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return []
+    return [] if a == b else [f"{where}: {a!r} != {b!r}"]
+
+
+def assert_roundtrip(contract: MLContract, encoded, where: dict[str, str], types: dict[str, str]) -> None:
+    """`contract`, written as collection keys and read back, is the same contract,
+    with paths and fields under their new references."""
+    decoded = decode(document(encoded, types))
+    expected = contract.model_dump(mode="python")
+    for role in ("inputs", "targets"):
+        for slot in expected[role]:
+            ref = where[slot["name"]]
+            slot["path" if slot["path"] is not None else "field"] = ref
+            for pointer in ("counts_field", "time_field", "task_field", "members_field", "crs_field"):
+                if slot[pointer]:
+                    slot[pointer] = where.get(slot[pointer], slot[pointer])
+            for key in NOT_STORED:
+                slot[key] = None
+    got = decoded.model_dump(mode="python")
+    got["tasks"] = expected["tasks"]          # tasks are the collection's own field
+    problems = _same(expected, got)
+    assert not problems, "the contract does not come back from its document:\n" + "\n".join(problems)
 
 
 def write(path: Path, collection: taco.Collection, samples: list[taco.Sample]) -> Path:

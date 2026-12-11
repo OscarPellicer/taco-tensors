@@ -188,6 +188,10 @@ class Band(ScopedModel):
     unit: str | None = None
     gsd_m: float | None = Field(default=None, description="Ground sample distance, in metres")
     nodata: float | None = None
+    scale_factor: float | None = Field(
+        default=None, description="This band's multiplicative factor, where it is not the slot's")
+    scale_offset: float | None = Field(
+        default=None, description="This band's offset, where it is not the slot's")
 
 
 class Slot(ScopedModel):

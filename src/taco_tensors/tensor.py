@@ -1,18 +1,24 @@
-"""The ``tensor:`` namespace: what a model needs that TACO 4.0.0 does not say yet.
+"""The ``tensor:`` namespace: what a model needs that TACO does not say yet.
 
-A TACO 4.0.0 collection already states which files and columns a model reads and
-predicts (``ml:inputs``, ``ml:targets``), what a label code means
+A TACO 4 collection (taco-eo 0.18.0) already states which files and columns a
+model reads and predicts (``ml:inputs``, ``ml:targets``), what a label code means
 (``labels:files``, ``labels:columns``), which instrument bands a file holds
-(``instrument:files``), the split and the citation. The slot contract
+(``instrument:files``, 1.1.0), each band's scale, offset, unit and nodata
+(``values:files``, 1.0.0), the split and the citation. The slot contract
 (:class:`~taco_tensors.contract.MLContract`) is split across those keys, and only
 the remainder goes under ``tensor:``. The remainder is grouped by where each
 field is expected to move upstream, so it can move without rewriting data:
 
 ``tensor:raster``
-    Per file: calibration, scale and offset, units, nodata, processing level, the
-    array axes of a Rumi file (``byx`` or ``tbyx``), and per-band variables that
-    have no wavelength (elevation, backscatter, NDVI). A proposed raster extension,
-    named after STAC ``raster:``.
+    Per file, what ``values:`` cannot hold: calibration, processing level, the
+    array axes of a Rumi file (``byx`` or ``tbyx``), per-band variables that have
+    no wavelength (elevation, backscatter, NDVI), the dimensionless unit ``"1"``
+    (``values:`` omits the unit of a unitless band, so "declared dimensionless"
+    and "not stated" would read the same), the nodata of a labelled file
+    (``values:`` leaves it to ``labels:``), and which of the values are a band's
+    own rather than the slot's (``bands[i].values``, and ``slot_values`` where
+    every band has its own and the slot states the same value too). Scale,
+    offset, unit and nodata themselves are in ``values:files``, once per band.
 ``tensor:annotation``
     Per geometry column, what upstream's ``annotation:`` (1.0.0) does not hold: the
     column of per-query object counts, and, for polygons, the columns saying which
@@ -21,8 +27,9 @@ field is expected to move upstream, so it can move without rewriting data:
     pixels (metres in a CRS) has no place in ``annotation:`` yet and is described
     here in full.
 ``tensor:instrument``
-    Per file whose bands no ``instrument:`` record can describe: radar
-    polarisations, nominal bands of a rendered picture, per-band GSD.
+    Per file whose bands no ``instrument:`` record can describe: nominal bands of
+    a rendered picture, and a product's own per-band GSD where it is not the
+    sensor's.
 ``tensor:labels``
     Per labelled file or column: our shared legend (``class_scheme`` +
     ``class_map``). Codes without ground truth are ``nodata`` classes of
@@ -41,13 +48,14 @@ variables and the labels), optionality, frame counts, per-object counts and CRS.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
 from typing import Any
 
 from .contract import Band, Calibration, MLContract, Modality, ProcessingLevel, Slot, SlotKind
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 KEYS = ("tensor:raster", "tensor:annotation", "tensor:instrument", "tensor:labels", "tensor:policy")
 
 #: Kinds whose value is a raster file.
@@ -155,7 +163,7 @@ def restore(rings: list[list[float]], reversed_: list[int] | None,
 
 @dataclass
 class Encoded:
-    """A slot contract stated as TACO 4.0.0 collection keys."""
+    """A slot contract stated as TACO 4 collection keys."""
 
     inputs: list[str] = field(default_factory=list)
     targets: list[str] = field(default_factory=list)
@@ -166,10 +174,13 @@ class Encoded:
     legends: dict[str, dict[str, str]] = field(default_factory=dict)
     #: field -> {format, coordinates, file, angle, classes}, for ``annotation:columns``
     annotation: dict[str, dict[str, Any]] = field(default_factory=dict)
-    #: file -> (AEOI instrument ids, band names), for ``instrument:files``
-    instrument_files: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
+    #: file -> its ``instrument:files`` entry (1.1.0): ``{"instruments": [...], "bands": [...]}``
+    #: when every band comes from the same instruments, else ``[{"band", "instruments"}, ...]``
+    instrument_files: dict[str, dict[str, Any] | list[dict[str, Any]]] = field(default_factory=dict)
     #: instruments missing from AEOI, for ``instrument:instruments``
     instrument_custom: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: file -> one ``{band, scale?, offset?, unit?, nodata?}`` per band in file order, for ``values:files``
+    values_files: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     tensor: dict[str, Any] = field(default_factory=dict)
 
 
@@ -177,6 +188,20 @@ def _aeoi_bands(identifier: str) -> dict[str, dict[str, Any]]:
     from taco.extensions._builtin.instrument.models import _aeoi_record
 
     return _aeoi_record(identifier)["bands"]
+
+
+def _instrument_bands(identifier: str, records: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """An instrument's band records: a custom or stored record, else AEOI's."""
+    return ((records or {}).get(identifier) or {}).get("bands") or _aeoi_bands(identifier)
+
+
+def instrument_pairs(entry: Any) -> list[tuple[str, list[str]]]:
+    """Each band of an ``instrument:files`` entry, in file order, with the instruments
+    that can provide it: the object form (one set of instruments for every band) or
+    the list form of a file assembled from several instruments (instrument 1.1.0)."""
+    if isinstance(entry, dict):
+        return [(name, list(entry["instruments"])) for name in entry["bands"]]
+    return [(item["band"], list(item["instruments"])) for item in entry or ()]
 
 
 def match_instrument(bands: list[Band], candidates: list[str], tolerance_nm: float = 15.0,
@@ -192,7 +217,7 @@ def match_instrument(bands: list[Band], candidates: list[str], tolerance_nm: flo
     radar = [b for b in bands if b.polarisation]
     if not candidates or (not spectral and not radar) or (spectral and radar):
         return None
-    table = custom[candidates[0]]["bands"] if candidates[0] in custom else _aeoi_bands(candidates[0])
+    table = _instrument_bands(candidates[0], custom)
     names = []
     for band in radar:
         named = [n for n, r in table.items() if r.get("polarization") == band.polarisation]
@@ -216,32 +241,163 @@ def match_instrument(bands: list[Band], candidates: list[str], tolerance_nm: flo
     if len(set(names)) != len(names):
         return None
     for other in candidates[1:]:
-        other_bands = custom[other]["bands"] if other in custom else _aeoi_bands(other)
-        if not set(names) <= set(other_bands):
+        if not set(names) <= set(_instrument_bands(other, custom)):
             return None
     return names
 
 
+def _instrument_entry(slot: Slot, candidates: list[Any], custom: dict[str, dict[str, Any]] | None
+                      ) -> dict[str, Any] | list[dict[str, Any]] | None:
+    """The ``instrument:files`` entry of a file, or None when its bands do not match.
+
+    `candidates` is a list of instrument ids for the object form, or one list of ids
+    per instrument band (in file order) for a file assembled from several instruments."""
+    if not candidates:
+        return None
+    if all(isinstance(item, (list, tuple)) for item in candidates):
+        channels = [b for b in slot.bands if not _derived(b)]
+        if len(channels) != len(candidates):
+            raise ValueError(f"slot {slot.name!r}: {len(candidates)} instrument lists for "
+                             f"{len(channels)} instrument bands")
+        entry = []
+        for band, ids in zip(channels, candidates, strict=True):
+            names = match_instrument([band], list(ids), custom=custom)
+            if names is None:
+                return None
+            entry.append({"band": names[0], "instruments": list(ids)})
+        return entry
+    names = match_instrument(list(slot.bands), list(candidates), custom=custom)
+    return None if names is None else {"instruments": list(candidates), "bands": names}
+
+
+#: (values:files key, slot field, band field) for each value ``values:`` holds.
+_VALUE_FIELDS = (("scale", "scale_factor", "scale_factor"), ("offset", "scale_offset", "scale_offset"),
+                 ("unit", "units", "unit"), ("nodata", "nodata", "nodata"))
+#: The dimensionless unit. ``values:`` omits the unit of a unitless band.
+_UNITLESS = "1"
+
+
+def _same(a: Any, b: Any) -> bool:
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
+    return a == b
+
+
+def _expressible(key: str, value: Any, labelled: bool) -> bool:
+    """Whether ``values:`` can state `value` for `key`."""
+    if value is None:
+        return False
+    if key == "unit" and value == _UNITLESS:
+        return False
+    return not (key == "nodata" and labelled)
+
+
+def _stored(key: str, value: Any) -> Any:
+    return _json_number(float(value)) if key in ("nodata", "scale", "offset") else value
+
+
+def _loaded(key: str, value: Any) -> Any:
+    return None if value is None else (value if key == "unit" else float(value))
+
+
+def _band_names(slot: Slot, count: int, instrument: Any) -> list[str]:
+    """Band names for ``values:files``: the instrument's, else a name per band."""
+    if instrument is not None:
+        names = [name for name, _ in instrument_pairs(instrument)]
+        if len(names) != count:
+            raise ValueError(f"slot {slot.name!r}: instrument:files lists {len(names)} of its {count} bands, "
+                             f"but values:files must list every band under the same names")
+        return names
+    bands = {band.index: band for band in slot.bands}
+    names = []
+    for index in range(count):
+        band = bands.get(index)
+        name = band and (band.variable or band.common_name or band.polarisation)
+        names.append(name or (slot.name if count == 1 else f"b{index}"))
+    return names
+
+
+def _split_values(slot: Slot, count: int | None, labelled: bool, instrument: Any
+                  ) -> tuple[list[dict[str, Any]] | None, dict[str, Any], dict[int, dict[str, Any]]]:
+    """A file slot's scale, offset, unit and nodata as ``values:files`` entries, the
+    slot-level remainder for ``tensor:raster``, and the per-band remainder.
+
+    ``values:`` holds each band's effective value: its own where it has one, else
+    the slot's. What it cannot hold stays in ``tensor:`` (unit "1", a labelled
+    file's nodata), together with which bands state a value of their own
+    (``values``) and, where every band does, whether the slot states it too
+    (``slot_values``), so :func:`decode` rebuilds the contract exactly.
+    """
+    bands = {band.index: band for band in slot.bands}
+    needed = any(_expressible(key, getattr(slot, attr), labelled)
+                 or any(_expressible(key, getattr(band, own), labelled) for band in slot.bands)
+                 for key, attr, own in _VALUE_FIELDS)
+    if needed and count is None:
+        raise ValueError(f"slot {slot.name!r}: say how many bands its file holds (band_counts)")
+    count = count or 0
+    if bands and max(bands) >= count:
+        raise ValueError(f"slot {slot.name!r}: band index {max(bands)} beyond the file's {count} bands")
+    entries: list[dict[str, Any]] = [{} for _ in range(count)]
+    record: dict[str, Any] = {}
+    per_band: dict[int, dict[str, Any]] = {}
+    slot_too: list[str] = []
+    for key, attr, own in _VALUE_FIELDS:
+        common = getattr(slot, attr)
+        owners = {i: getattr(b, own) for i, b in bands.items() if getattr(b, own) is not None}
+        for i in range(count):
+            value = owners.get(i, common)
+            if _expressible(key, value, labelled):
+                entries[i][key] = _stored(key, value)
+        for i, value in owners.items():
+            if _expressible(key, value, labelled):
+                per_band.setdefault(i, {}).setdefault("values", []).append(key)
+            else:
+                per_band.setdefault(i, {})[own] = _stored(key, value)
+        if common is None:
+            continue
+        inherit = [i for i in range(count) if i not in owners]
+        if not _expressible(key, common, labelled):
+            record[attr] = _stored(key, common)
+        elif not inherit:
+            # Every band states its own value, so the slot's cannot be read off a band
+            # that inherits it: flag it where it equals theirs, else keep it here.
+            if all(_expressible(key, v, labelled) and _same(v, common) for v in owners.values()):
+                slot_too.append(key)
+            else:
+                record[attr] = _stored(key, common)
+    if slot_too:
+        record["slot_values"] = slot_too
+    if not any(entries):
+        return None, record, per_band
+    names = _band_names(slot, count, instrument)
+    return [{"band": name, **entry} for name, entry in zip(names, entries, strict=True)], record, per_band
+
+
 def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
-           instruments: dict[str, list[str]] | None = None,
+           instruments: dict[str, list[Any]] | None = None,
            custom: dict[str, dict[str, Any]] | None = None,
            column_types: dict[str, str] | None = None,
            legends: dict[str, dict[str, str]] | None = None,
-           geometry: dict[str, dict[str, Any]] | None = None) -> Encoded:
-    """State `contract` as TACO 4.0.0 keys plus the ``tensor:`` remainder.
+           geometry: dict[str, dict[str, Any]] | None = None,
+           band_counts: dict[str, int] | None = None) -> Encoded:
+    """State `contract` as TACO 4 keys plus the ``tensor:`` remainder.
 
     `where` maps each slot name to its new reference: a structure declaration or a
     qualified column (``ds:question``, ``sample/rumi:ds:date``). Column pointers
     (``time_field`` and the like) are mapped with the same table, keyed by the old
     reference. `axes` gives ``byx`` or ``tbyx`` for each raster file. `instruments`
-    lists the AEOI instruments a file's bands may come from. `legends` names the
-    publisher's standard legend of a labelled file or column (``labels:legends``).
-    `geometry` adds, per geometry slot name, what ``annotation:`` needs and the
-    contract does not say: ``file`` (else the one fixed raster input), ``angle``
-    (required for oriented boxes), ``classes``, and the ``reversed`` and ``closed``
-    columns :func:`orient` fills for polygons.
+    lists the AEOI instruments a file's bands may come from, or, for a file
+    assembled from several instruments, one such list per instrument band.
+    `legends` names the publisher's standard legend of a labelled file or column
+    (``labels:legends``). `geometry` adds, per geometry slot name, what
+    ``annotation:`` needs and the contract does not say: ``file`` (else the one
+    fixed raster input), ``angle`` (required for oriented boxes), ``classes``, and
+    the ``reversed`` and ``closed`` columns :func:`orient` fills for polygons.
+    `band_counts` gives the number of bands of each file whose slot lists no
+    bands, where ``values:files`` needs one entry per band.
     """
     geometry = geometry or {}
+    band_counts = band_counts or {}
     fixed = [where[s.name] for s in contract.inputs
              if s.path is not None and s.kind is SlotKind.RASTER and "*" not in where[s.name]]
     instruments = instruments or {}
@@ -258,46 +414,46 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
         rules: dict[str, Any] = {}
 
         if is_file and slot.kind not in _TEXT:
-            record = _clean({
-                "axes": axes.get(ref),
-                "calibration": slot.calibration.value if slot.calibration else None,
-                "scale_factor": slot.scale_factor, "scale_offset": slot.scale_offset,
-                "units": slot.units, "nodata": _json_number(_number(slot.nodata)),
-                "processing_level": slot.processing_level.value if slot.processing_level else None,
-            })
-            # A band that is a quantity rather than a channel of an instrument (a
-            # DEM, an alpha mask) is described here in full, GSD included.
-            variables = [_clean({"index": b.index, "variable": b.variable, "unit": b.unit,
-                                 "nodata": _json_number(_number(b.nodata)),
-                                 "gsd_m": b.gsd_m if _derived(b) else None})
-                         for b in slot.bands if b.variable or b.unit or b.nodata is not None or _derived(b)]
-            if variables:
-                record["bands"] = variables
-            raster[ref] = record
-            names = match_instrument(list(slot.bands), instruments.get(ref, []), custom=custom)
-            if names is not None:
-                out.instrument_files[ref] = (instruments[ref], names)
-                for identifier in instruments[ref]:
+            entry = _instrument_entry(slot, instruments.get(ref, []), custom)
+            if entry is not None:
+                out.instrument_files[ref] = entry
+                pairs = instrument_pairs(entry)
+                for identifier in dict.fromkeys(i for _, ids in pairs for i in ids):
                     if identifier in (custom or {}):
                         out.instrument_custom[identifier] = custom[identifier]
                 # The product's own pixel size where it is not the sensor's (a mosaic
                 # resampled to 4.78 m from 3 m scenes): an amendment per band index.
-                first = instruments[ref][0]
-                table = (custom or {}).get(first, {}).get("bands") or _aeoi_bands(first)
-                bands = [b for b in slot.bands if not _derived(b)]
-                gsd = {str(b.index): b.gsd_m for b, name in zip(bands, names, strict=True)
-                       if b.gsd_m is not None and b.gsd_m != table.get(name, {}).get("gsd")}
+                channels = [b for b in slot.bands if not _derived(b)]
+                gsd = {str(b.index): b.gsd_m for b, (name, ids) in zip(channels, pairs, strict=True)
+                       if b.gsd_m is not None and b.gsd_m != _instrument_bands(ids[0], custom).get(name, {}).get("gsd")}
                 if gsd:
                     amended[ref] = {"gsd_m": gsd}
             elif any(not _derived(b) for b in slot.bands):
-                # Temporary: bands TACO's instrument extension cannot hold yet, radar
-                # polarisations above all (instrument 1.0.0 requires a wavelength), and
-                # nominal channels of a camera whose response is not published.
+                # Bands TACO's instrument extension cannot hold: nominal channels of
+                # a camera whose response is not published.
                 amended[ref] = {"bands": [_clean({
                     "index": b.index, "common_name": b.common_name,
                     "center_wavelength": b.center_wavelength, "full_width_half_max": b.full_width_half_max,
                     "polarisation": b.polarisation, "gsd_m": b.gsd_m})
                     for b in slot.bands if not _derived(b)]}
+            count = band_counts.get(ref) or (max(b.index for b in slot.bands) + 1 if slot.bands else None)
+            values, rest, per_band = _split_values(slot, count, slot.classes is not None, entry)
+            if values is not None:
+                out.values_files[ref] = values
+            record = _clean({
+                "axes": axes.get(ref),
+                "calibration": slot.calibration.value if slot.calibration else None,
+                "processing_level": slot.processing_level.value if slot.processing_level else None,
+                **rest,
+            })
+            # A band that is a quantity rather than a channel of an instrument (a
+            # DEM, an alpha mask) is described here in full, GSD included.
+            variables = [_clean({"index": b.index, "variable": b.variable,
+                                 "gsd_m": b.gsd_m if _derived(b) else None, **per_band.get(b.index, {})})
+                         for b in slot.bands if b.variable or _derived(b) or b.index in per_band]
+            if variables:
+                record["bands"] = variables
+            raster[ref] = record
 
         if slot.kind in _GEOMETRY:
             extra = geometry.get(slot.name, {})
@@ -347,7 +503,8 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
                   "tensor:instrument": amended, "tensor:labels": labels, "tensor:policy": {"slots": policy}}
     # Store kind, modality or structure only where the derivation disagrees.
     document = _document(out, column_types or {})
-    derived = {slot.name: slot for slot in (*decode(document).inputs, *decode(document).targets)}
+    decoded = decode(document)
+    derived = {slot.name: slot for slot in (*decoded.inputs, *decoded.targets)}
     for slot in (*contract.inputs, *contract.targets):
         got = derived[slot.name]
         rules = policy[where[slot.name]]
@@ -359,21 +516,26 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
     return out
 
 
-def _document(encoded: Encoded, column_types: dict[str, str]) -> dict[str, Any]:
+def document(encoded: Encoded, column_types: dict[str, str] | None = None) -> dict[str, Any]:
     """The collection keys `encoded` produces, as they read back from COLLECTION.json."""
+    return json.loads(json.dumps(_document(encoded, column_types or {})))
+
+
+def _document(encoded: Encoded, column_types: dict[str, str]) -> dict[str, Any]:
     def legend(table):
         return {ref: {str(code): _clean({"name": name, "description": description, "nodata": nodata or None})
                       for code, (name, description, nodata) in codes.items()} for ref, codes in table.items()}
+    used = dict.fromkeys(i for entry in encoded.instrument_files.values()
+                         for _, ids in instrument_pairs(entry) for i in ids)
     doc: dict[str, Any] = {"ml:inputs": encoded.inputs, "ml:targets": encoded.targets,
                            "labels:files": legend(encoded.labels_files),
                            "labels:columns": legend(encoded.labels_columns),
                            "annotation:columns": encoded.annotation,
-                           "instrument:files": {ref: {"instruments": ids, "bands": names}
-                                                for ref, (ids, names) in encoded.instrument_files.items()},
+                           "instrument:files": encoded.instrument_files,
                            "instrument:instruments": {
                                identifier: encoded.instrument_custom.get(identifier)
-                               or {"bands": _aeoi_bands(identifier)}
-                               for ids, _ in encoded.instrument_files.values() for identifier in ids},
+                               or {"bands": _aeoi_bands(identifier)} for identifier in used},
+                           "values:files": encoded.values_files,
                            "taco:metadata": {"_": {name: {"type": kind} for name, kind in column_types.items()}}}
     doc.update(encoded.tensor)
     return doc
@@ -391,7 +553,7 @@ def _column_type(document: dict[str, Any], ref: str) -> str | None:
 
 
 def _modality(kind: SlotKind, raster: dict[str, Any], amended: dict[str, Any] | None,
-              aeoi: tuple[list[str], list[str]] | None, types: dict[str, Any]) -> Modality | None:
+              pairs: list[tuple[str, list[str]]], records: dict[str, Any]) -> Modality | None:
     if kind in _TEXT:
         return Modality.TEXT
     if kind in _MASK_KINDS:
@@ -401,15 +563,14 @@ def _modality(kind: SlotKind, raster: dict[str, Any], amended: dict[str, Any] | 
     variables = {band.get("variable") for band in raster.get("bands", [])}
     if amended and any(band.get("polarisation") for band in amended.get("bands", ())):
         return Modality.SAR
-    if aeoi and any("polarization" in (types.get(aeoi[0][0], {}).get("bands") or _aeoi_bands(aeoi[0][0]))[name]
-                    for name in aeoi[1]):
+    if any("polarization" in _instrument_bands(ids[0], records)[name] for name, ids in pairs):
         return Modality.SAR
     if "surface_altitude" in variables or "height_above_mean_sea_level" in variables:
         return Modality.ELEVATION
-    count = len(aeoi[1]) if aeoi else len(amended.get("bands", ())) if amended else 0
+    count = len(pairs) if pairs else len(amended.get("bands", ())) if amended else 0
     if count == 0:
         return None
-    if (aeoi and types.get(aeoi[0][0], {}).get("type") == "hyperspectral") or count >= 50:
+    if (pairs and records.get(pairs[0][1][0], {}).get("type") == "hyperspectral") or count >= 50:
         return Modality.HYPERSPECTRAL
     return Modality.OPTICAL if count <= 4 else Modality.MULTISPECTRAL
 
@@ -454,8 +615,44 @@ def _float(value: Any) -> float | None:
     return None if value is None else float(value)
 
 
+def _read_values(raster: dict[str, Any], entries: list[dict[str, Any]], bands: list[Band]
+                 ) -> tuple[dict[str, Any], list[Band]]:
+    """The slot-level scale, offset, units and nodata, and the bands with their own,
+    from ``values:files`` and the ``tensor:raster`` remainder (see :func:`_split_values`).
+
+    A collection written by others carries no ``tensor:`` marker: a value every band
+    shares is the slot's, and one that differs between bands is each band's own."""
+    marked: dict[int, set[str]] = {int(extra["index"]): set(extra.get("values", ()))
+                                   for extra in raster.get("bands", [])}
+    slot: dict[str, Any] = {}
+    bands = list(bands)
+    for key, attr, own in _VALUE_FIELDS:
+        present = {i: _loaded(key, entry[key]) for i, entry in enumerate(entries) if key in entry}
+        owners = {i for i, keys in marked.items() if key in keys}
+        inherit = {i: v for i, v in present.items() if i not in owners}
+        others = len(entries) - len([i for i in owners if i < len(entries)])
+        if attr in raster:
+            common = _loaded(key, raster[attr])
+        elif key in raster.get("slot_values", ()):
+            common = next(iter(present.values()))
+        elif inherit and len(inherit) == others and all(_same(v, next(iter(inherit.values())))
+                                                         for v in inherit.values()):
+            common = next(iter(inherit.values()))
+        else:
+            common = None
+            owners |= set(inherit)
+        slot[attr] = common
+        for i in sorted(owners):
+            if i not in present:
+                continue
+            while len(bands) <= i:
+                bands.append(Band(index=len(bands)))
+            bands[i] = bands[i].model_copy(update={own: present[i]})
+    return slot, bands
+
+
 def decode(document: dict[str, Any]) -> MLContract:
-    """The slot contract a TACO 4.0.0 collection document states."""
+    """The slot contract a TACO 4 collection document states."""
     structure = set(document.get("taco:structure", ()))
     raster_all = document.get("tensor:raster", {})
     amended_all = document.get("tensor:instrument", {})
@@ -463,6 +660,7 @@ def decode(document: dict[str, Any]) -> MLContract:
     policy_all = document.get("tensor:policy", {}).get("slots", {})
     aeoi_files = document.get("instrument:files", {})
     aeoi_records = document.get("instrument:instruments", {})
+    values_all = document.get("values:files", {})
     slots: dict[str, list[Slot]] = {"input": [], "target": []}
     for role, refs in (("input", document.get("ml:inputs", [])), ("target", document.get("ml:targets", []))):
         for ref in refs:
@@ -470,20 +668,18 @@ def decode(document: dict[str, Any]) -> MLContract:
             raster = raster_all.get(ref, {})
             policy = dict(policy_all.get(ref, {}))
             kind = SlotKind(policy.pop("kind")) if "kind" in policy else _kind(ref, is_file, document, raster)
-            files = aeoi_files.get(ref)
-            aeoi = (files["instruments"], files["bands"]) if files else None
+            pairs = instrument_pairs(aeoi_files.get(ref))
             bands: list[Band] = []
-            if aeoi:
-                table = aeoi_records.get(aeoi[0][0], {}).get("bands") or _aeoi_bands(aeoi[0][0])
-                for index, name in enumerate(aeoi[1]):
-                    record = table[name]
-                    radar = record.get("polarization") in _POLARISATIONS
-                    bands.append(Band(index=index, common_name=record.get("common_name"),
-                                      center_wavelength=record.get("center_wavelength"),
-                                      # a radar band's bandwidth is in MHz, not a width in nm
-                                      full_width_half_max=None if radar else record.get("bandwidth"),
-                                      polarisation=record["polarization"] if radar else None,
-                                      gsd_m=record.get("gsd")))
+            for index, (name, ids) in enumerate(pairs):
+                record = _instrument_bands(ids[0], aeoi_records)[name]
+                radar = record.get("polarization") in _POLARISATIONS
+                bands.append(Band(index=index, common_name=record.get("common_name"),
+                                  center_wavelength=record.get("center_wavelength"),
+                                  # a radar band's bandwidth is in MHz, not a width in nm
+                                  full_width_half_max=None if radar else record.get("bandwidth"),
+                                  polarisation=record["polarization"] if radar else None,
+                                  gsd_m=record.get("gsd")))
+            if pairs:
                 for index, value in amended_all.get(ref, {}).get("gsd_m", {}).items():
                     bands[int(index)] = bands[int(index)].model_copy(update={"gsd_m": value})
             elif ref in amended_all:
@@ -492,10 +688,13 @@ def decode(document: dict[str, Any]) -> MLContract:
                 index = extra["index"]
                 while len(bands) <= index:
                     bands.append(Band(index=len(bands)))
-                bands[index] = bands[index].model_copy(update={
-                    "variable": extra.get("variable"), "unit": extra.get("unit"),
-                    "nodata": _float(extra.get("nodata")),
-                    **({"gsd_m": extra["gsd_m"]} if "gsd_m" in extra else {})})
+                # Containers written before values:files keep unit and nodata here.
+                update = {key: (_float(extra[key]) if key in ("nodata", "scale_factor", "scale_offset")
+                                else extra[key])
+                          for key in ("variable", "unit", "nodata", "gsd_m", "scale_factor", "scale_offset")
+                          if key in extra}
+                bands[index] = bands[index].model_copy(update=update)
+            values, bands = _read_values(raster, values_all.get(ref) or [], bands)
             legend = (document.get("labels:files", {}) if is_file else document.get("labels:columns", {})).get(ref)
             classes = descriptions = None
             marker = labels_all.get(ref, {})
@@ -514,7 +713,7 @@ def decode(document: dict[str, Any]) -> MLContract:
             ignored += [code for code in no_data[1:] if code not in ignored]
             override = policy.pop("modality", ...)
             modality = ((None if override is None else Modality(override)) if override is not ...
-                        else _modality(kind, raster, amended_all.get(ref), aeoi, aeoi_records))
+                        else _modality(kind, raster, amended_all.get(ref), pairs, aeoi_records))
             structure_name = policy.pop("structure", "series" if kind is SlotKind.RASTER_SERIES else "single")
             slots[role].append(Slot(
                 name=policy.pop("name", ref.rsplit("/", 1)[-1].split(".")[0].split(":")[-1]),
@@ -522,12 +721,12 @@ def decode(document: dict[str, Any]) -> MLContract:
                 path=ref if is_file else None, field=None if is_file else ref,
                 bands=bands,
                 calibration=Calibration(raster["calibration"]) if "calibration" in raster else None,
-                scale_factor=raster.get("scale_factor"), scale_offset=raster.get("scale_offset"),
+                scale_factor=values["scale_factor"], scale_offset=values["scale_offset"],
                 approx_scale_factor=policy.pop("approx_scale_factor", None),
                 approx_scale_offset=policy.pop("approx_scale_offset", None),
                 processing_level=(ProcessingLevel(raster["processing_level"])
                                   if "processing_level" in raster else None),
-                units=raster.get("units") or _geometry_units(document, ref), nodata=_float(raster.get("nodata")),
+                units=values["units"] or _geometry_units(document, ref), nodata=values["nodata"],
                 classes=classes, class_descriptions=descriptions,
                 class_scheme=marker.get("class_scheme"), class_map=marker.get("class_map"),
                 ignore_index=no_data[0] if no_data else None,
@@ -544,5 +743,5 @@ def is_tensor(document: dict[str, Any]) -> bool:
     return "tensor:version" in document
 
 
-__all__ = ["KEYS", "VERSION", "Encoded", "decode", "encode", "is_tensor", "legend_codes", "match_instrument",
-           "orient", "restore"]
+__all__ = ["KEYS", "VERSION", "Encoded", "decode", "document", "encode", "instrument_pairs", "is_tensor",
+           "legend_codes", "match_instrument", "orient", "restore"]
