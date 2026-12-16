@@ -91,6 +91,12 @@ class VariableValue:
         warnings.warn("VariableValue.slot is deprecated; use .variable", DeprecationWarning, stacklevel=2)
         return self.variable
 
+    @slot.setter
+    def slot(self, value: Variable) -> None:
+        import warnings
+        warnings.warn("VariableValue.slot is deprecated; use .variable", DeprecationWarning, stacklevel=2)
+        self.variable = value
+
     @property
     def name(self) -> str:
         return self.variable.name
@@ -1101,6 +1107,22 @@ def _wave(blob: bytes, name: str) -> tuple[np.ndarray, int]:
 
 
 __all__ = ["Dataset", "VariableValue"]
+
+
+_dataclass_init = VariableValue.__init__
+
+
+def _init_accepting_slot(self, *args, slot: Variable | None = None, **kwargs) -> None:
+    # `slot=` is the name before the rename. In dataclasses.replace(value, slot=x) the
+    # old `variable` is passed too, and the explicit `slot` is the change, so it wins.
+    if slot is not None:
+        import warnings
+        warnings.warn("VariableValue(slot=) is deprecated; use variable=", DeprecationWarning, stacklevel=2)
+        kwargs["variable"] = slot
+    _dataclass_init(self, *args, **kwargs)
+
+
+VariableValue.__init__ = _init_accepting_slot
 
 
 def __getattr__(name: str) -> Any:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import struct
 import wave
@@ -321,6 +322,16 @@ def test_the_names_before_the_rename_still_work_with_a_warning(tmp_path: Path, m
     value = dataset[0]["frames"]
     with pytest.warns(DeprecationWarning, match=r"\.variable"):
         assert value.slot is value.variable
+    with pytest.warns(DeprecationWarning, match="variable="):
+        copy = type(value)(slot=value.variable, array=value.array, sample=value.sample)
+    assert copy.variable is value.variable
+    other = value.variable.model_copy(update={"name": "other"})
+    with pytest.warns(DeprecationWarning, match="variable="):
+        moved = dataclasses.replace(value, slot=other)
+    assert moved.variable is other
+    with pytest.warns(DeprecationWarning, match=r"\.variable"):
+        moved.slot = value.variable
+    assert moved.variable is value.variable
     with pytest.warns(DeprecationWarning, match="VariableValue"):
         assert taco_tensors.SlotValue is VariableValue
     with pytest.warns(DeprecationWarning, match="VariableValue"):
