@@ -1,4 +1,4 @@
-"""The slot contract: which assets a model reads, and what it predicts.
+"""The ML contract: which assets a model reads, and what it predicts.
 
 ``taco:structure`` says how a dataset is stored. This says how it is used: the
 role of each asset, the shape of each target, and the physical meaning of the
@@ -60,8 +60,8 @@ class ProcessingLevel(_Vocabulary):
     UNKNOWN = "unknown"                  #: not stated
 
 
-class SlotKind(_Vocabulary):
-    """What a slot holds, and therefore how it is read or predicted."""
+class VariableKind(_Vocabulary):
+    """What a variable holds, and therefore how it is read or predicted."""
 
     RASTER = "raster"                    #: (C, H, W), e.g. a 3x512x512 RGB tile
     RASTER_SERIES = "raster_series"      #: (T, C, H, W), e.g. 12 monthly Sentinel-2 scenes
@@ -149,7 +149,7 @@ class Task(_Vocabulary):
 class ClassScheme(_Vocabulary):
     """Shared legends that datasets can map their own classes onto.
 
-    A slot keeps its own legend in `classes`. Declaring a scheme with a `class_map`
+    A variable keeps its own legend in `classes`. Declaring a scheme with a `class_map`
     says where each of those classes lands in the shared one, so two datasets can
     be trained together on the same label space. No scheme means the dataset's
     own legend is the only one. Other schemes may be named, in their own
@@ -173,7 +173,7 @@ SCHEME_CLASSES: dict[ClassScheme, tuple[str, ...]] = {
 
 
 class Band(ScopedModel):
-    """One band of a slot. Spectral and radar fields are both optional, so one
+    """One band of a variable. Spectral and radar fields are both optional, so one
     band table serves every modality."""
 
     index: int
@@ -182,25 +182,26 @@ class Band(ScopedModel):
     full_width_half_max: float | None = Field(
         default=None, description="Full width at half maximum, in nm")
     variable: str | None = Field(
-        default=None, description="Measured quantity, preferably a CF standard name")
+        default=None, description="Quantity this band measures, preferably a CF standard name "
+                                  "(a band property, not a contract Variable)")
     polarisation: Literal["VV", "VH", "HH", "HV", "VV-VH", "HH-HV"] | None = Field(
         default=None, description="Radar transmit and receive polarisation")
     unit: str | None = None
     gsd_m: float | None = Field(default=None, description="Ground sample distance, in metres")
     nodata: float | None = None
     scale_factor: float | None = Field(
-        default=None, description="This band's multiplicative factor, where it is not the slot's")
+        default=None, description="This band's multiplicative factor, where it is not the variable's")
     scale_offset: float | None = Field(
-        default=None, description="This band's offset, where it is not the slot's")
+        default=None, description="This band's offset, where it is not the variable's")
 
 
-class Slot(ScopedModel):
+class Variable(ScopedModel):
     """One thing a model reads or predicts."""
 
     name: str
-    kind: SlotKind
+    kind: VariableKind
     role: Literal["input", "target"] | None = Field(
-        default=None, description="Set from the list the slot appears in")
+        default=None, description="Set from the list the variable appears in")
     modality: Modality | None = None
     structure: Literal["single", "bitemporal", "series", "video", "mosaic", "cross-view"] = "single"
 
@@ -246,9 +247,9 @@ class Slot(ScopedModel):
 
     crs: str | None = Field(
         default=None,
-        description="CRS of this slot's grid, constant over the slot, such as EPSG:32631; "
+        description="CRS of this variable's grid, constant over the variable, such as EPSG:32631; "
                     "`crs_field` when it varies per sample")
-    crs_field: str | None = Field(default=None, description="Column holding this slot's CRS")
+    crs_field: str | None = Field(default=None, description="Column holding this variable's CRS")
     time_field: str | None = Field(default=None, description="Column holding acquisition times")
     counts_field: str | None = Field(default=None, description="Column holding per-object counts")
     members_field: str | None = Field(
@@ -260,26 +261,26 @@ class Slot(ScopedModel):
         default=None,
         description="The task this target serves, where the collection lists several, "
                     "such as change-detection beside semantic-segmentation")
-    optional: bool = Field(default=False, description="Whether samples may omit this slot")
+    optional: bool = Field(default=False, description="Whether samples may omit this variable")
 
 
 class MLContract(CollectionModel):
     """What a model reads and what it predicts, for this collection."""
 
-    inputs: list[Slot]
-    targets: list[Slot] = Field(default_factory=list)
+    inputs: list[Variable]
+    targets: list[Variable] = Field(default_factory=list)
     tasks: list[str] = Field(
-        default_factory=list, description="Tasks these target slots can serve")
+        default_factory=list, description="Tasks these target variables can serve")
 
     @model_validator(mode="after")
     def _stamp_roles(self) -> MLContract:
-        """Fill each slot's role from the list it appears in, and reject a mismatch."""
-        for role, slots in (("input", self.inputs), ("target", self.targets)):
-            for slot in slots:
-                if slot.role is None:
-                    object.__setattr__(slot, "role", role)
-                elif slot.role != role:
-                    raise ValueError(f"slot {slot.name!r} is declared {slot.role!r} "
+        """Fill each variable's role from the list it appears in, and reject a mismatch."""
+        for role, variables in (("input", self.inputs), ("target", self.targets)):
+            for variable in variables:
+                if variable.role is None:
+                    object.__setattr__(variable, "role", role)
+                elif variable.role != role:
+                    raise ValueError(f"variable {variable.name!r} is declared {variable.role!r} "
                                      f"but appears under {role}s")
         return self
 
@@ -301,6 +302,31 @@ def contract_of(collection: dict[str, Any]) -> MLContract:
     return MLContract.model_validate(collection[key])
 
 
-__all__ = ["CONTRACT_KEYS", "SCHEME_CLASSES", "Band", "Calibration", "ClassScheme", "MLContract", "Modality",
-           "ProcessingLevel", "Slot", "SlotKind", "Task",
-           "contract_key", "contract_of"]
+#: Names before the rename to "variable", kept for one release.
+_DEPRECATED = {"Slot": "Variable", "SlotKind": "VariableKind"}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _DEPRECATED:
+        import warnings
+        warnings.warn(f"taco_tensors.contract.{name} is deprecated; use {_DEPRECATED[name]}",
+                      DeprecationWarning, stacklevel=2)
+        return globals()[_DEPRECATED[name]]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "CONTRACT_KEYS",
+    "SCHEME_CLASSES",
+    "Band",
+    "Calibration",
+    "ClassScheme",
+    "MLContract",
+    "Modality",
+    "ProcessingLevel",
+    "Task",
+    "Variable",
+    "VariableKind",
+    "contract_key",
+    "contract_of",
+]

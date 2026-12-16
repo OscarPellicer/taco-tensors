@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "taco-tensors"
 version = "0.1.0"
-description = "Read TACO containers as typed, decoded arrays, using each collection's slot contract."
+description = "Read TACO containers as typed, decoded arrays, using each collection's ML contract."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

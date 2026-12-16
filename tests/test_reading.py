@@ -1,4 +1,4 @@
-"""What `taco_tensors.Dataset` makes of each kind of slot, on small TACO 4.0.0 archives."""
+"""What `taco_tensors.Dataset` makes of each kind of variable, on small TACO 4.0.0 archives."""
 
 from __future__ import annotations
 
@@ -13,8 +13,12 @@ import taco
 from fixtures4 import collection, sample, tif, write
 from pydantic import BaseModel
 
-from taco_tensors import Dataset
-from taco_tensors.contract import SlotKind, Task
+import taco_tensors
+import taco_tensors.contract
+import taco_tensors.dataset
+import taco_tensors.viz
+from taco_tensors import Dataset, VariableValue
+from taco_tensors.contract import Task, Variable, VariableKind
 from taco_tensors.dataset import _wave
 
 rasterio = pytest.importorskip("rasterio")
@@ -40,7 +44,7 @@ class Date(BaseModel):
 
 def test_names_print_as_they_are_stored() -> None:
     assert str(Task.COUNTING) == f"{Task.COUNTING}" == "counting"
-    assert f"{SlotKind.MASK:>6}" == "  mask"
+    assert f"{VariableKind.MASK:>6}" == "  mask"
 
 
 def test_boxes_come_back_one_per_row_and_their_counts_must_add_up(tmp_path: Path) -> None:
@@ -99,7 +103,7 @@ def test_physical_values_leave_nodata_out(tmp_path: Path) -> None:
 
 
 def test_band_nodata_is_masked_on_its_own_band(tmp_path: Path) -> None:
-    # As geonrw declares its elevation target: -9999 on the band, none on the slot.
+    # As geonrw declares its elevation target: -9999 on the band, none on the variable.
     elevation = tif(tmp_path / "src" / "dem.tif", np.array([[[-9999, 50], [60, 70]]], "float32"))
     image = tif(tmp_path / "src" / "image.tif",
                 np.array([[[0, 1], [2, 3]], [[0, 5], [5, 0]]], "uint16"))
@@ -113,7 +117,7 @@ def test_band_nodata_is_masked_on_its_own_band(tmp_path: Path) -> None:
     masked = Dataset(path, masked=True)[0]
     assert masked["elevation"].valid.tolist() == [[[False, True], [True, True]]]
     assert masked["elevation"].physical.compressed().tolist() == [50, 60, 70]
-    # The slot's nodata applies to every band; a band's only to that band.
+    # The variable's nodata applies to every band; a band's only to that band.
     assert masked["image"].valid.tolist() == [[[True, True], [True, False]],
                                               [[True, False], [False, True]]]
     plain = Dataset(path)[0]
@@ -147,9 +151,9 @@ def test_several_nodata_codes_are_all_ignored(tmp_path: Path) -> None:
                                licenses=["MIT"], providers=["me"], ml=ML(targets=["label.tif"]),
                                labels=Labels(files={"label.tif": codes}), tensor={"version": "0.1.0"})
     dataset = Dataset(write(tmp_path / "x.zip", declared, [sample(0, {"label.tif": label})]), masked=True)
-    slot = dataset.contract.targets[0]
+    variable = dataset.contract.targets[0]
     # Classes stay positional: 2 is named, and ignored; 255 lies past them.
-    assert (slot.classes, slot.ignore_index, slot.ignore_classes) == (["water", "land", "cloud"], 2, [255])
+    assert (variable.classes, variable.ignore_index, variable.ignore_classes) == (["water", "land", "cloud"], 2, [255])
     assert dataset[0]["label"].valid.tolist() == [[True, True], [False, False]]
 
 
@@ -228,7 +232,7 @@ def test_per_frame_dates_follow_the_frame_numbers(tmp_path: Path) -> None:
     assert value.times == [f"2020-{i + 1:02d}-01" for i in range(12)]
 
 
-def _two_slot_samples(root: Path, offset: int = 0) -> list[taco.Sample]:
+def _two_variable_samples(root: Path, offset: int = 0) -> list[taco.Sample]:
     out = []
     for index in range(3):
         value = offset + index
@@ -239,7 +243,7 @@ def _two_slot_samples(root: Path, offset: int = 0) -> list[taco.Sample]:
     return out
 
 
-TWO_SLOTS = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"},
+TWO_VARIABLES = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"},
                         {"name": "s2", "kind": "raster_series", "path": "s2/t*[1,3].tif",
                          "structure": "series"}]}
 
@@ -248,8 +252,8 @@ def test_a_folder_container_reads_like_its_zip(tmp_path: Path) -> None:
     # The same samples written as ZIP and as FOLDER decode to the same arrays: a
     # folder's payload is DATA/<relative_path> itself, with no byte range to seek.
     structure = ["image.tif", "s2/t*[1,3].tif"]
-    zipped = Dataset(_archive(tmp_path / "x.zip", structure, TWO_SLOTS, _two_slot_samples(tmp_path / "a")))
-    folder = Dataset(_archive(tmp_path / "x", structure, TWO_SLOTS, _two_slot_samples(tmp_path / "b")))
+    zipped = Dataset(_archive(tmp_path / "x.zip", structure, TWO_VARIABLES, _two_variable_samples(tmp_path / "a")))
+    folder = Dataset(_archive(tmp_path / "x", structure, TWO_VARIABLES, _two_variable_samples(tmp_path / "b")))
     assert Path(folder.path).is_dir()
     assert len(folder) == len(zipped) == 3
     for index in range(3):
@@ -265,8 +269,8 @@ def test_a_tacocat_reads_like_its_partitions(tmp_path: Path) -> None:
     # the list of archives, series frames included.
     structure = ["image.tif", "s2/t*[1,3].tif"]
     root = tmp_path / "ds"
-    parts = [_archive(root / f"x.{part:04d}.zip", structure, TWO_SLOTS,
-                      _two_slot_samples(tmp_path / "src", 10 * part)) for part in range(2)]
+    parts = [_archive(root / f"x.{part:04d}.zip", structure, TWO_VARIABLES,
+                      _two_variable_samples(tmp_path / "src", 10 * part)) for part in range(2)]
     catalog = taco.consolidate([str(part) for part in parts])
     listed = Dataset(parts)
     for opened in (Dataset(catalog), Dataset(root)):
@@ -292,15 +296,42 @@ def test_a_reference_names_a_level_only_when_it_is_one(tmp_path: Path) -> None:
     assert dataset.column("frames").to_pylist() == [7]
 
 
-def test_read_decodes_only_the_slots_asked_for(tmp_path: Path) -> None:
+def test_read_decodes_only_the_variables_asked_for(tmp_path: Path) -> None:
     image = tif(tmp_path / "src" / "image.tif", np.zeros((1, 2, 2), "uint8"))
     contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"}],
                 "targets": [{"name": "frames", "kind": "scalar", "field": "frames"}]}
     dataset = Dataset(_archive(tmp_path / "x.zip", ["image.tif"], contract,
                                [sample(0, {"image.tif": image}, model=Frames(frames=7))], {"samples": Frames}))
     assert set(dataset.read(0, ["frames"])) == {"frames"}
-    with pytest.raises(KeyError, match="no slot"):
+    assert set(dataset.read(0, variables=["frames"])) == {"frames"}
+    with pytest.raises(KeyError, match="no variable"):
         dataset.read(0, ["nothing"])
+
+
+def test_the_names_before_the_rename_still_work_with_a_warning(tmp_path: Path, monkeypatch) -> None:
+    image = tif(tmp_path / "src" / "image.tif", np.zeros((1, 2, 2), "uint8"))
+    contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"}],
+                "targets": [{"name": "frames", "kind": "scalar", "field": "frames"}]}
+    dataset = Dataset(_archive(tmp_path / "x.zip", ["image.tif"], contract,
+                               [sample(0, {"image.tif": image}, model=Frames(frames=7))], {"samples": Frames}))
+    with pytest.warns(DeprecationWarning, match="slots="):
+        assert set(dataset.read(0, slots=["frames"])) == {"frames"}
+    with pytest.raises(TypeError), pytest.warns(DeprecationWarning, match="slots="):
+        dataset.read(0, variables=["frames"], slots=["frames"])
+    value = dataset[0]["frames"]
+    with pytest.warns(DeprecationWarning, match=r"\.variable"):
+        assert value.slot is value.variable
+    with pytest.warns(DeprecationWarning, match="VariableValue"):
+        assert taco_tensors.SlotValue is VariableValue
+    with pytest.warns(DeprecationWarning, match="VariableValue"):
+        assert taco_tensors.dataset.SlotValue is VariableValue
+    with pytest.warns(DeprecationWarning, match="Variable"):
+        assert taco_tensors.contract.Slot is Variable
+    with pytest.warns(DeprecationWarning, match="VariableKind"):
+        assert taco_tensors.contract.SlotKind is VariableKind
+    monkeypatch.setattr(taco_tensors.viz, "plot_variable", lambda value, axis: value.name)
+    with pytest.warns(DeprecationWarning, match="plot_variable"):
+        assert taco_tensors.plot_slot(value, None) == "frames"
 
 
 def test_wave_files_decode_to_channels_and_a_sample_rate() -> None:
@@ -341,7 +372,7 @@ def test_frames_decodes_only_the_chosen_files_of_a_series(tmp_path: Path) -> Non
     assert value.times == ["2020-11-01", "2020-04-01"]
     with pytest.raises(IndexError, match="outside"):
         dataset.read(0, frames={"s2": [12]})
-    with pytest.raises(KeyError, match="no slot"):
+    with pytest.raises(KeyError, match="no variable"):
         dataset.read(0, frames={"nothing": [0]})
 
 
@@ -391,7 +422,7 @@ def test_a_band_count_outside_the_rule_is_refused(tmp_path: Path) -> None:
     contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.png",
                             "bands": [{"index": k} for k in range(4)]}]}
     dataset = Dataset(_archive(tmp_path / "x.zip", ["image.png"], contract, rows))
-    with pytest.raises(ValueError, match="2 channels, but the slot declares 4"):
+    with pytest.raises(ValueError, match="2 channels, but the variable declares 4"):
         dataset[0]
 
 
@@ -442,15 +473,15 @@ def test_release_codes_come_back_as_class_indices(tmp_path: Path) -> None:
     files = encoded.labels_files["label.tif"]
     assert sorted(files) == [0, 99, 100, 200]
     assert files[99][2] is True                                                # 99 is the no-data code
-    slot = decode(document(encoded)).targets[0]
-    assert slot.classes == ["land", "water", "cloud"]
-    assert slot.ignore_index == 255
+    variable = decode(document(encoded)).targets[0]
+    assert variable.classes == ["land", "water", "cloud"]
+    assert variable.ignore_index == 255
     stored = np.array([[0, 100], [200, 99]], "uint8")
-    assert _to_classes(stored, slot).tolist() == [[0, 1], [2, 255]]
-    assert _to_classes(stored.astype("int32"), slot).tolist() == [[0, 1], [2, 255]]
-    assert _to_classes(stored, slot).dtype == np.int64
+    assert _to_classes(stored, variable).tolist() == [[0, 1], [2, 255]]
+    assert _to_classes(stored.astype("int32"), variable).tolist() == [[0, 1], [2, 255]]
+    assert _to_classes(stored, variable).dtype == np.int64
     with pytest.raises(ValueError, match="code"):
-        _to_classes(np.array([[5]], "uint8"), slot)
+        _to_classes(np.array([[5]], "uint8"), variable)
     with pytest.raises(ValueError, match="have no stored code"):
         release_codes(contract.targets[0], {0: 0, 100: 1})                     # "cloud" has no code
     # Read through a container: the file holds the codes, the reader gives indices.

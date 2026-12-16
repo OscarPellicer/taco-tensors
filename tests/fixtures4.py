@@ -1,6 +1,6 @@
 """Small TACO 4 containers written with upstream taco (taco-eo 0.18.0), for the reader tests.
 
-A test states its slot contract the way the slot model does (inputs, targets,
+A test states its variable contract the way the variable model does (inputs, targets,
 paths, fields); :func:`collection` splits it over ``ml:``, ``labels:``,
 ``annotation:``, ``instrument:``, ``values:`` and ``tensor:`` with
 :func:`taco_tensors.tensor.encode`, as a builder does, so the reader sees what a
@@ -43,7 +43,7 @@ def collection(contract: dict[str, Any], structure: list[str], levels: dict[str,
                extra_levels: list[taco.Level] | None = None, id: str = "reading",
                codes: dict[str, dict[int, int]] | None = None,
                code_dtypes: dict[str, str] | None = None) -> taco.Collection:
-    """A collection declaring `contract`. A field slot, and a bare column pointer such
+    """A collection declaring `contract`. A field variable, and a bare column pointer such
     as ``counts_field``, is read from ``<namespace>:<name>`` at the ``samples`` level
     unless `where` says otherwise. With ``tensor=False`` nothing of the contract is
     written, as in a container that declares none. `codes` keeps a mask's release
@@ -62,15 +62,15 @@ def collection(contract: dict[str, Any], structure: list[str], levels: dict[str,
     if tensor:
         parsed = MLContract.model_validate(contract)
         refs = dict(where or {})
-        for slot in (*parsed.inputs, *parsed.targets):
-            refs.setdefault(slot.name, slot.path if slot.path else f"{namespace}:{slot.field}")
-            for pointer in (slot.counts_field, slot.time_field, slot.task_field, slot.members_field):
+        for variable in (*parsed.inputs, *parsed.targets):
+            refs.setdefault(variable.name, variable.path if variable.path else f"{namespace}:{variable.field}")
+            for pointer in (variable.counts_field, variable.time_field, variable.task_field, variable.members_field):
                 if pointer and ":" not in pointer:
                     refs.setdefault(pointer, f"{namespace}:{pointer}")
         types = {name: str(spec.type) for fields in declared.metadata.values() for name, spec in fields.items()}
-        # One band per file unless the slot lists its bands or the test says otherwise.
-        counts = {refs[slot.name]: 1 for slot in (*parsed.inputs, *parsed.targets)
-                  if slot.path and not slot.bands}
+        # One band per file unless the variable lists its bands or the test says otherwise.
+        counts = {refs[variable.name]: 1 for variable in (*parsed.inputs, *parsed.targets)
+                  if variable.path and not variable.bands}
         counts.update(band_counts or {})
         encoded = taco_tensors_encode(parsed, refs, types, geometry, legends, instruments, counts,
                                       codes, code_dtypes)
@@ -105,7 +105,7 @@ def taco_tensors_encode(parsed, refs, types, geometry, legends, instruments=None
                   instruments=instruments, band_counts=band_counts, codes=codes, code_dtypes=code_dtypes)
 
 
-#: Slot fields decode does not read back from the collection: the CRS and the
+#: Variable fields decode does not read back from the collection: the CRS and the
 #: frame count are read from the payloads and the metadata.
 NOT_STORED = ("crs", "frames_field")
 
@@ -129,17 +129,17 @@ def assert_roundtrip(contract: MLContract, encoded, where: dict[str, str], types
     decoded = decode(document(encoded, types))
     expected = contract.model_dump(mode="python")
     for role in ("inputs", "targets"):
-        for slot in expected[role]:
-            ref = where[slot["name"]]
-            slot["path" if slot["path"] is not None else "field"] = ref
+        for variable in expected[role]:
+            ref = where[variable["name"]]
+            variable["path" if variable["path"] is not None else "field"] = ref
             for pointer in ("counts_field", "time_field", "task_field", "members_field", "crs_field"):
-                if slot[pointer]:
-                    slot[pointer] = where.get(slot[pointer], slot[pointer])
+                if variable[pointer]:
+                    variable[pointer] = where.get(variable[pointer], variable[pointer])
             for key in NOT_STORED:
-                slot[key] = None
-            if codes and slot["name"] in codes:
-                slot["class_codes"] = dict(codes[slot["name"]])
-                slot["class_dtype"] = (code_dtypes or {}).get(slot["name"])
+                variable[key] = None
+            if codes and variable["name"] in codes:
+                variable["class_codes"] = dict(codes[variable["name"]])
+                variable["class_dtype"] = (code_dtypes or {}).get(variable["name"])
     got = decoded.model_dump(mode="python")
     got["tasks"] = expected["tasks"]          # tasks are the collection's own field
     problems = _same(expected, got)

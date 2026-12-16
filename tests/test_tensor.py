@@ -1,7 +1,8 @@
-"""The slot contract stated as TACO 4 keys: labels 1.3.0, annotation 1.0.0, instrument 1.1.0, values 1.0.0."""
+"""The variable contract stated as TACO 4 keys: labels 1.3.0, annotation 1.0.0, instrument 1.1.0, values 1.0.0."""
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from fixtures4 import assert_roundtrip, collection, sample, tif, write
 from pydantic import BaseModel
 
 from taco_tensors import Dataset
-from taco_tensors.contract import MLContract, SlotKind
+from taco_tensors.contract import MLContract, VariableKind
 from taco_tensors.tensor import decode, document, encode, orient, restore
 
 pytest.importorskip("rasterio")
@@ -56,8 +57,8 @@ def test_geometry_goes_to_upstream_annotation(tmp_path: Path) -> None:
         "ds:outlines": {"format": "polygon", "coordinates": "pixel", "file": "image.tif"},
         "ds:oriented": {"format": "cxcywha", "coordinates": "pixel", "file": "image.tif", "angle": angle}}
     assert dataset.collection["tensor:annotation"] == {"ds:outlines": {"reversed": "ds:reversed", "closed": "ds:closed"}}
-    kinds = {slot.name: slot.kind for slot in dataset.contract.targets}
-    assert kinds == {"outlines": SlotKind.POLYGON, "oriented": SlotKind.BBOX_OBB}
+    kinds = {variable.name: variable.kind for variable in dataset.contract.targets}
+    assert kinds == {"outlines": VariableKind.POLYGON, "oriented": VariableKind.BBOX_OBB}
     value = dataset[0]
     assert [ring.shape for ring in value["outlines"].array] == [(4, 2), (3, 2)]
     assert value["oriented"].array.shape == (1, 5)
@@ -89,8 +90,8 @@ def test_geometry_in_metres_stays_in_tensor() -> None:
     assert encoded.tensor["tensor:annotation"]["ds:polygon_xy"] == {
         "geometry": "polygon", "format": "polygon", "units": "m", "counts": "ds:polygon_len"}
     document = {"ml:inputs": encoded.inputs, "ml:targets": encoded.targets, **encoded.tensor}
-    slot = decode(document).targets[0]
-    assert (slot.kind, slot.units, slot.counts_field) == (SlotKind.POLYGON, "m", "ds:polygon_len")
+    variable = decode(document).targets[0]
+    assert (variable.kind, variable.units, variable.counts_field) == (VariableKind.POLYGON, "m", "ds:polygon_len")
 
 
 def test_a_standard_legend_is_named_in_labels() -> None:
@@ -117,9 +118,9 @@ def test_radar_bands_are_matched_to_aeoi_by_polarisation() -> None:
     assert encoded.tensor["tensor:instrument"] == {"sar.tif": {"gsd_m": {"0": 10.0, "1": 10.0}}}
     document = {"ml:inputs": encoded.inputs, "taco:structure": ["sar.tif"], **encoded.tensor,
                 "instrument:files": {"sar.tif": {"instruments": ["CSAR_S1A", "CSAR_S1B"], "bands": ["VV", "VH"]}}}
-    slot = decode(document).inputs[0]
-    assert slot.modality.value == "sar"
-    assert [(band.polarisation, band.gsd_m) for band in slot.bands] == [("VV", 10.0), ("VH", 10.0)]
+    variable = decode(document).inputs[0]
+    assert variable.modality.value == "sar"
+    assert [(band.polarisation, band.gsd_m) for band in variable.bands] == [("VV", 10.0), ("VH", 10.0)]
 
 
 #: Sentinel-2 bands as AEOI records them; a band matched to an instrument is read back with its record.
@@ -149,10 +150,10 @@ def test_scale_offset_unit_and_nodata_go_to_values_once_per_band() -> None:
 def test_a_labelled_file_keeps_its_nodata_out_of_values() -> None:
     contract = {"inputs": [], "targets": [{"name": "label", "kind": "mask", "path": "label.tif",
                                           "classes": ["land", "water"], "nodata": 255, "units": "1"}]}
-    doc, slot = _roundtrip(contract, {"label": "label.tif"})
+    doc, variable = _roundtrip(contract, {"label": "label.tif"})
     assert "values:files" not in doc or "label.tif" not in doc["values:files"]
     assert doc["tensor:raster"]["label.tif"] == {"nodata": 255.0, "units": "1"}
-    assert slot.targets[0].nodata == 255
+    assert variable.targets[0].nodata == 255
 
 
 def test_a_labelled_file_may_still_have_a_unit_in_values() -> None:
@@ -168,14 +169,28 @@ def test_nan_nodata_is_the_string_nan() -> None:
                             "nodata": float("nan"),
                             "bands": [{"index": 0, "variable": "surface_altitude", "unit": "m",
                                        "nodata": float("nan"), "gsd_m": 30.0}]}]}
-    doc, slot = _roundtrip(contract, {"dem": "dem.tif"})
+    doc, variable = _roundtrip(contract, {"dem": "dem.tif"})
     assert doc["values:files"]["dem.tif"] == [{"band": "surface_altitude", "unit": "m", "nodata": "nan"}]
-    # The band states unit and nodata itself and so does the slot: flagged, not repeated.
+    # The band states unit and nodata itself and so does the variable: flagged, not repeated.
     assert doc["tensor:raster"]["dem.tif"] == {
-        "slot_values": ["unit", "nodata"],
+        "variable_values": ["unit", "nodata"],
         "bands": [{"index": 0, "variable": "surface_altitude", "gsd_m": 30.0, "values": ["unit", "nodata"]}]}
-    assert math.isnan(slot.inputs[0].nodata)
-    assert math.isnan(slot.inputs[0].bands[0].nodata)
+    assert math.isnan(variable.inputs[0].nodata)
+    assert math.isnan(variable.inputs[0].bands[0].nodata)
+
+
+def test_the_keys_written_before_0_3_0_still_decode() -> None:
+    # Containers written before the rename keep "slots" and "slot_values" until rewritten.
+    contract = {"inputs": [{"name": "dem", "kind": "raster", "path": "dem.tif", "units": "m",
+                            "nodata": float("nan"), "task": "regression",
+                            "bands": [{"index": 0, "variable": "surface_altitude", "unit": "m",
+                                       "nodata": float("nan"), "gsd_m": 30.0}]}]}
+    doc, current = _roundtrip(contract, {"dem": "dem.tif"})
+    assert set(doc["tensor:policy"]) == {"variables"}
+    old = json.loads(json.dumps(doc))
+    old["tensor:policy"] = {"slots": old["tensor:policy"].pop("variables")}
+    old["tensor:raster"]["dem.tif"]["slot_values"] = old["tensor:raster"]["dem.tif"].pop("variable_values")
+    assert decode(old).model_dump_json() == current.model_dump_json()
 
 
 def test_bands_that_scale_differently_keep_their_own_scale() -> None:
@@ -193,27 +208,27 @@ def test_bands_that_scale_differently_keep_their_own_scale() -> None:
         {"band": "surface_temperature", "scale": 0.00341802, "offset": 149.0, "unit": "K", "nodata": 0.0}]
 
 
-def test_values_a_band_has_and_the_slot_has_not() -> None:
-    # Every band states the same nodata, the slot none: not to be read as the slot's.
+def test_values_a_band_has_and_the_variable_has_not() -> None:
+    # Every band states the same nodata, the variable none: not to be read as the variable's.
     contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif",
                             "bands": [{"index": 0, "nodata": -1}, {"index": 1, "nodata": -1}]}]}
-    doc, slot = _roundtrip(contract, {"image": "image.tif"})
-    assert slot.inputs[0].nodata is None
-    # The slot's value differs from every band's own: kept beside them.
+    doc, variable = _roundtrip(contract, {"image": "image.tif"})
+    assert variable.inputs[0].nodata is None
+    # The variable's value differs from every band's own: kept beside them.
     contract["inputs"][0]["nodata"] = 7
-    doc, slot = _roundtrip(contract, {"image": "image.tif"})
+    doc, variable = _roundtrip(contract, {"image": "image.tif"})
     assert doc["tensor:raster"]["image.tif"]["nodata"] == 7.0
 
 
-def test_a_collection_without_tensor_values_reads_shared_values_as_the_slots() -> None:
+def test_a_collection_without_tensor_values_reads_shared_values_as_the_variables() -> None:
     # As another writer would store Landsat: no tensor: marker at all.
     doc = {"ml:inputs": ["l8.tif"], "taco:structure": ["l8.tif"],
            "values:files": {"l8.tif": [{"band": "SR_B1", "scale": 2.75e-5, "offset": -0.2, "nodata": 0},
                                        {"band": "ST_B10", "scale": 0.00341802, "offset": 149.0, "unit": "K",
                                         "nodata": 0}]}}
-    slot = decode(doc).inputs[0]
-    assert (slot.nodata, slot.scale_factor, slot.units) == (0.0, None, None)
-    assert [(b.scale_factor, b.scale_offset, b.unit) for b in slot.bands] == [
+    variable = decode(doc).inputs[0]
+    assert (variable.nodata, variable.scale_factor, variable.units) == (0.0, None, None)
+    assert [(b.scale_factor, b.scale_offset, b.unit) for b in variable.bands] == [
         (2.75e-5, -0.2, None), (0.00341802, 149.0, "K")]
 
 
@@ -245,12 +260,12 @@ def test_values_and_instrument_must_name_the_same_bands() -> None:
 def test_a_file_assembled_from_several_instruments_lists_each_band() -> None:
     contract = {"inputs": [{"name": "stack", "kind": "raster", "path": "stack.tif", "nodata": 0,
                             "bands": [{**S2_RED, "index": 0}, {"index": 1, "polarisation": "VV", "gsd_m": 10.0}]}]}
-    doc, slot = _roundtrip(contract, {"stack": "stack.tif"},
+    doc, variable = _roundtrip(contract, {"stack": "stack.tif"},
                            instruments={"stack.tif": [["MSI_S2A", "MSI_S2B"], ["CSAR_S1A"]]})
     assert doc["instrument:files"]["stack.tif"] == [{"band": "B4", "instruments": ["MSI_S2A", "MSI_S2B"]},
                                                     {"band": "VV", "instruments": ["CSAR_S1A"]}]
     assert doc["values:files"]["stack.tif"] == [{"band": "B4", "nodata": 0.0}, {"band": "VV", "nodata": 0.0}]
-    assert [b.polarisation for b in slot.inputs[0].bands] == [None, "VV"]
+    assert [b.polarisation for b in variable.inputs[0].bands] == [None, "VV"]
 
 
 def test_values_written_through_upstream_validate(tmp_path: Path) -> None:
