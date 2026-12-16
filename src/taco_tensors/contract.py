@@ -237,6 +237,12 @@ class Slot(ScopedModel):
         default=None, description="Class a loss must not score, such as unannotated pixels")
     ignore_classes: list[int] | None = Field(
         default=None, description="Further classes a loss must not score")
+    class_codes: dict[int, int] | None = Field(
+        default=None,
+        description="Stored code -> class index, where a mask file keeps the publisher's own codes "
+                    "(0/255, 10..70, palette positions); the reader returns class indices")
+    class_dtype: str | None = Field(
+        default=None, description="Dtype of the class indices the reader returns for `class_codes`")
 
     crs: str | None = Field(
         default=None,

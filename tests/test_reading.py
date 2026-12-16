@@ -343,3 +343,122 @@ def test_frames_decodes_only_the_chosen_files_of_a_series(tmp_path: Path) -> Non
         dataset.read(0, frames={"s2": [12]})
     with pytest.raises(KeyError, match="no slot"):
         dataset.read(0, frames={"nothing": [0]})
+
+
+def _png(path: Path, array: np.ndarray, mode: str, palette: list[int] | None = None) -> Path:
+    from PIL import Image
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.fromarray(array, mode=None if mode == "P" else mode)
+    if mode == "P":
+        image = Image.fromarray(array).convert("P")
+        image.putpalette(palette)
+    image.save(path)
+    return path
+
+
+RGB = {"inputs": [{"name": "image", "kind": "raster", "path": "image.png",
+                   "bands": [{"index": 0, "common_name": "red"}, {"index": 1, "common_name": "green"},
+                             {"index": 2, "common_name": "blue"}]}]}
+
+
+@pytest.mark.parametrize("gdal", [True, False])
+def test_a_picture_fits_its_declared_bands(tmp_path: Path, monkeypatch, gdal: bool) -> None:
+    # One file per sample, read through PIL or GDAL: grey replicated, a palette
+    # expanded, an alpha channel dropped; a picture is never masked.
+    import taco_tensors.dataset as module
+
+    monkeypatch.setattr(module, "_has_rasterio", lambda: gdal)
+    grey = np.arange(16, dtype="uint8").reshape(4, 4)
+    rgba = np.dstack([grey, grey + 1, grey + 2, np.full_like(grey, 7)])
+    codes = np.array([[0, 1], [1, 0]], "uint8")
+    palette = [10, 20, 30, 40, 50, 60] + [0] * 762
+    rows = [sample(0, {"image.png": _png(tmp_path / "src" / "grey.png", grey, "L")}),
+            sample(1, {"image.png": _png(tmp_path / "src" / "rgba.png", rgba, "RGBA")}),
+            sample(2, {"image.png": _png(tmp_path / "src" / "pal.png", codes, "P", palette)})]
+    dataset = Dataset(_archive(tmp_path / "x.zip", ["image.png"], RGB, rows), masked=True)
+    out = [dataset[i]["image"].array for i in range(3)]
+    assert all(a.shape[0] == 3 for a in out)
+    assert np.array_equal(np.ma.getdata(out[0]), np.broadcast_to(grey, (3, 4, 4)))
+    assert np.array_equal(np.ma.getdata(out[1]), rgba.transpose(2, 0, 1)[:3])
+    assert np.ma.getdata(out[2])[:, 0, 1].tolist() == [40, 50, 60]
+    assert all(np.ma.getmask(a) is np.ma.nomask for a in out)
+
+
+def test_a_band_count_outside_the_rule_is_refused(tmp_path: Path) -> None:
+    two = np.zeros((4, 4, 2), "uint8")
+    rows = [sample(0, {"image.png": _png(tmp_path / "src" / "la.png", two, "LA")})]
+    contract = {"inputs": [{"name": "image", "kind": "raster", "path": "image.png",
+                            "bands": [{"index": k} for k in range(4)]}]}
+    dataset = Dataset(_archive(tmp_path / "x.zip", ["image.png"], contract, rows))
+    with pytest.raises(ValueError, match="2 channels, but the slot declares 4"):
+        dataset[0]
+
+
+def test_a_window_and_chosen_steps_of_a_cube_equal_the_full_read(tmp_path: Path) -> None:
+    stack = np.arange(4 * 2 * 8 * 8, dtype="uint16").reshape(4, 2, 8, 8)
+    cube = _cube(tmp_path / "src" / "series.rumi", stack, ["2020-01-01", "2020-02-01", "2020-03-01", "2020-04-01"])
+    contract = {"inputs": [{"name": "series", "kind": "raster_series", "path": "rumi/series.rumi",
+                            "structure": "series", "bands": [{"index": 0}, {"index": 1}]}]}
+    path = write(tmp_path / "x.zip", collection(contract, ["rumi/series.rumi"]),
+                 [sample(0, {"rumi/series.rumi": cube})])
+    dataset = Dataset(path)
+    full = np.asarray(dataset[0]["series"].array)
+    window = np.asarray(dataset.read(0, window=(2, 3, 4, 5))["series"].array)
+    assert np.array_equal(window, full[..., 2:6, 3:8])
+    steps = dataset.read(0, frames={"series": [3, 1]}, window=(0, 0, 2, 2))["series"].array
+    assert np.array_equal(np.asarray(steps), full[[3, 1], :, 0:2, 0:2])
+    with pytest.raises(ValueError, match="window"):
+        dataset.read(0, window=(0, 0, 0, 4))
+
+
+def test_a_window_of_a_geotiff_and_a_picture(tmp_path: Path) -> None:
+    array = np.arange(3 * 6 * 6, dtype="uint8").reshape(3, 6, 6)
+    rows = [sample(0, {"image.tif": tif(tmp_path / "src" / "i.tif", array),
+                       "image.png": _png(tmp_path / "src" / "i.png", array.transpose(1, 2, 0).copy(), "RGB")})]
+    contract = {"inputs": [{"name": "tiff", "kind": "raster", "path": "image.tif",
+                            "bands": [{"index": k} for k in range(3)]},
+                           {"name": "png", "kind": "raster", "path": "image.png",
+                            "bands": [{"index": k} for k in range(3)]}]}
+    dataset = Dataset(_archive(tmp_path / "x.zip", ["image.tif", "image.png"], contract, rows,
+                               band_counts={"image.tif": 3, "image.png": 3}))
+    got = dataset.read(0, window=(1, 2, 3, 4))
+    for name in ("tiff", "png"):
+        assert np.array_equal(np.ma.getdata(got[name].array), array[:, 1:4, 2:6])
+
+
+def test_release_codes_come_back_as_class_indices(tmp_path: Path) -> None:
+    from taco_tensors.contract import MLContract
+    from taco_tensors.dataset import _to_classes
+    from taco_tensors.tensor import decode, document, encode, release_codes
+
+    contract = MLContract.model_validate(
+        {"inputs": [{"name": "image", "kind": "raster", "path": "image.tif"}],
+         "targets": [{"name": "label", "kind": "mask", "path": "label.tif", "classes": ["land", "water", "cloud"],
+                      "ignore_index": 255}]})
+    codes = {0: 0, 100: 1, 200: 2, 99: 255}
+    encoded = encode(contract, where={"image": "image.tif", "label": "label.tif"}, axes={},
+                     codes={"label": codes}, code_dtypes={"label": "int64"})
+    files = encoded.labels_files["label.tif"]
+    assert sorted(files) == [0, 99, 100, 200]
+    assert files[99][2] is True                                                # 99 is the no-data code
+    slot = decode(document(encoded)).targets[0]
+    assert slot.classes == ["land", "water", "cloud"]
+    assert slot.ignore_index == 255
+    stored = np.array([[0, 100], [200, 99]], "uint8")
+    assert _to_classes(stored, slot).tolist() == [[0, 1], [2, 255]]
+    assert _to_classes(stored.astype("int32"), slot).tolist() == [[0, 1], [2, 255]]
+    assert _to_classes(stored, slot).dtype == np.int64
+    with pytest.raises(ValueError, match="code"):
+        _to_classes(np.array([[5]], "uint8"), slot)
+    with pytest.raises(ValueError, match="have no stored code"):
+        release_codes(contract.targets[0], {0: 0, 100: 1})                     # "cloud" has no code
+    # Read through a container: the file holds the codes, the reader gives indices.
+    image = tif(tmp_path / "src" / "image.tif", np.zeros((1, 2, 2), "uint8"))
+    label = tif(tmp_path / "src" / "label.tif", stored[None])
+    declared = collection(contract.model_dump(mode="json", exclude_none=True), ["image.tif", "label.tif"],
+                          codes={"label": codes}, code_dtypes={"label": "int64"})
+    path = write(tmp_path / "x.zip", declared, [sample(0, {"image.tif": image, "label.tif": label})])
+    value = Dataset(path, masked=True)[0]["label"].array
+    assert np.ma.getdata(value).tolist() == [[0, 1], [2, 255]]
+    assert np.ma.getmaskarray(value).tolist() == [[False, False], [False, True]]

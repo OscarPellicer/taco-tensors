@@ -192,28 +192,35 @@ def _nodata_pixels(stored: np.ndarray, slot: Slot) -> np.ndarray:
 
     The slot's ``nodata`` applies to every band; a band's ``nodata`` to that band
     only, on the band axis (third from last: ``(C, H, W)`` or ``(T, C, H, W)``).
+    A NaN sentinel marks every non-finite value, as masked_invalid does.
     """
-    def equal(values, fill):
-        # A NaN sentinel marks every non-finite value, as masked_invalid does.
-        return ~np.isfinite(values) if math.isnan(fill) else values == fill
-
     stored = np.asarray(stored)
-    invalid = np.zeros(stored.shape, bool)
     if stored.dtype.kind not in "biuf":
-        return invalid
-    if slot.nodata is not None:
-        invalid |= equal(stored, slot.nodata)
+        return np.zeros(stored.shape, bool)
     fills = [band.nodata for band in slot.bands]
+    invalid = _equal(stored, slot.nodata) if slot.nodata is not None else None
     if all(fill is None for fill in fills):
-        return invalid
+        return np.zeros(stored.shape, bool) if invalid is None else invalid
+    if invalid is None:
+        invalid = np.zeros(stored.shape, bool)
     if stored.ndim >= 3 and stored.shape[-3] == len(fills):
         for position, fill in enumerate(fills):
             if fill is not None:
-                invalid[..., position, :, :] |= equal(stored[..., position, :, :], fill)
+                invalid[..., position, :, :] |= _equal(stored[..., position, :, :], fill)
     elif len(fills) == 1:
         # One band, stored without a band axis: a scalar or an (H, W) plane.
-        invalid |= equal(stored, fills[0])
+        invalid |= _equal(stored, fills[0])
     return invalid
+
+
+def _with_mask(array, extra: np.ndarray):
+    """`array` (plain or masked) with `extra` masked too, without copying the data;
+    `nomask` when nothing at all is masked."""
+    data = np.ma.getdata(array)
+    mask = np.ma.getmask(array)
+    if extra.any():
+        mask = extra if mask is np.ma.nomask else (mask | extra)
+    return np.ma.MaskedArray(data, mask=mask, copy=False)
 
 
 def _absent(value: Any) -> bool:
@@ -460,46 +467,88 @@ class Dataset:
         offset, size = self._where(part, relative_path)
         return self._backend.gdal_path(part, relative_path, offset, size)
 
-    def _raster(self, part: str, relative_path: str, *, bands: int | None = None):
+    def _raster(self, part: str, relative_path: str, *, bands: int | None = None,
+                window: Sequence[int] | None = None, steps: Sequence[int] | None = None):
         """Decode one raster payload, reading it in place inside the archive.
 
-        `bands` is how many channels the slot declares. A file may carry more
-        -- a PNG saved with an alpha channel the publisher never used -- and
-        those are dropped. A palette image is expanded to its colours first,
-        because its single band holds palette positions, not the picture.
+        `bands` is how many channels the slot declares, and the file is brought
+        to it by one rule (:func:`_fit_bands`): channels past it (an alpha the
+        publisher never used) are dropped, a palette picture is expanded to its
+        colours, and a grey picture under a colour slot is repeated into each
+        channel. Any other count is an error.
+
+        `window` is ``(row, column, height, width)`` in the file's pixels, and
+        `steps` the time steps of a Rumi Cube; a Rumi file decodes only the tiles
+        and steps they touch.
+
+        Rumi files are read by Rumi and pictures (JPEG, PNG, ...) by Pillow; only
+        another format (a GeoTIFF or JPEG 2000 stored as it was shipped) needs
+        rasterio, which is imported then and only then.
         """
         if relative_path.endswith(".rumi"):
-            return self._rumi(part, relative_path, bands=bands)
+            return self._rumi(part, relative_path, bands=bands, window=window, steps=steps)
+        lower = relative_path.lower()
+        if lower.endswith(PICTURES):
+            # A PNG decodes faster through GDAL (unmasked) than through Pillow
+            # (0.6 vs 2.4 ms for a 512 x 512 RGB label), so GDAL is used for PNGs
+            # where rasterio is installed; JPEGs are faster through Pillow.
+            if not (lower.endswith(".png") and _has_rasterio()):
+                array = _picture(self._blob(part, relative_path), relative_path, bands, self._shrink, window)
+                if array is not None:
+                    return np.ma.MaskedArray(array, copy=False) if self.masked else array
+            return self._gdal(part, relative_path, bands=bands, window=window, picture=True)
+        return self._gdal(part, relative_path, bands=bands, window=window)
+
+    def _gdal(self, part: str, relative_path: str, *, bands: int | None = None,
+              window: Sequence[int] | None = None, picture: bool = False):
+        """A payload decoded by GDAL: a GeoTIFF or JPEG 2000 kept as shipped, or a
+        PNG. A mask is read only where a georeferenced file has one; a picture's
+        transparency (a PNG's tRNS colour) is a property of the picture, not
+        nodata, and is never asked for."""
         import warnings
 
-        import rasterio
-        from rasterio.errors import NotGeoreferencedWarning
+        try:
+            import rasterio
+            from rasterio.enums import ColorInterp, MaskFlags
+            from rasterio.errors import NotGeoreferencedWarning
+        except ImportError:
+            raise ImportError(f"{relative_path}: this format needs rasterio, which is not installed "
+                              f"(pip install rasterio)") from None
+        from rasterio.windows import Window
 
-        # A PNG or JPEG has no map grid, and that is normal for a picture.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", NotGeoreferencedWarning)
             with rasterio.open(self._gdal_path(part, relative_path)) as source:
-                shrink = self._shrink(source.width, source.height)
-                array = source.read(masked=self.masked, out_shape=(
-                    source.count, source.height // shrink, source.width // shrink))
-            if bands and bands > 1 and source.count == 1 and _has_palette(source):
-                palette = source.colormap(1)
-                lookup = np.array([palette.get(i, (0, 0, 0, 0)) for i in range(256)], dtype="uint8")
-                array = np.moveaxis(lookup[np.asarray(array[0], dtype="uint8")], -1, 0)
-        if bands:
-            if array.shape[0] < bands:
-                raise ValueError(f"{relative_path}: {array.shape[0]} channels, but the "
-                                 f"slot declares {bands}")
-            array = array[:bands]
+                masks = self.masked and not picture and any(MaskFlags.all_valid not in flags for flags in source.mask_flag_enums)
+                if window is not None:
+                    row, col, height, width = (int(v) for v in window)
+                    array = source.read(masked=masks, window=Window(col, row, width, height))
+                else:
+                    shrink = self._shrink(source.width, source.height)
+                    array = source.read(masked=masks, out_shape=(
+                        source.count, source.height // shrink, source.width // shrink))
+                palette = None
+                if bands and bands > 1 and source.count == 1 and source.colorinterp[0] == ColorInterp.palette:
+                    colours = source.colormap(1)
+                    palette = np.array([colours.get(i, (0, 0, 0, 0)) for i in range(256)], dtype="uint8")
+        mask = np.ma.getmask(array)
+        array = _fit_bands(np.ma.getdata(array), bands, relative_path, palette)
+        if self.masked:
+            if mask is not np.ma.nomask and mask.shape[0] != array.shape[0]:
+                mask = np.broadcast_to(mask[:1], array.shape) if mask.shape[0] == 1 else mask[:array.shape[0]]
+            return np.ma.MaskedArray(array, mask=mask, copy=False)
         return array
 
-    def _rumi(self, part: str, relative_path: str, *, bands: int | None = None):
+    def _rumi(self, part: str, relative_path: str, *, bands: int | None = None,
+              window: Sequence[int] | None = None, steps: Sequence[int] | None = None):
         """Decode one Rumi payload in place: (B, H, W) for an Image, (T, B, H, W)
-        for a Cube. The header comes from the level's `rumi:header` column.
+        for a Cube, or the `window` and `steps` asked for. The header comes from
+        the level's `rumi:header` column.
 
         Rumi stores no nodata, so the value each source file tagged as nodata
         (one per time step) is the row value `tensor:stored_nodata`, and is
-        masked here as GDAL masks a GeoTIFF's tag.
+        masked here as GDAL masks a GeoTIFF's tag. A mask is built only where a
+        step has such a value; otherwise the array is returned as decoded.
         """
         import rumi
 
@@ -507,27 +556,34 @@ class Dataset:
         path = self._gdal_path(part, relative_path)
         if header is None:
             header = rumi.info(source=path).header
-        array = np.asarray(rumi.read(path, header))
+        options: dict[str, Any] = {}
+        if window is not None:
+            options["window"] = tuple(int(v) for v in window)
+        if steps is not None:
+            options["time"] = [int(k) for k in steps]
+        array = np.asarray(rumi.read(path, header, **options))
         if bands and array.shape[-3] > bands:
             array = array[..., :bands, :, :]
+        if not self.masked:
+            return array
         # A labelled file's codes without ground truth are said by labels: (nodata
         # classes), not by a tag its source file carried: a release may tag a code
         # that is a class (Kuro Siwo tags 0, "invalid", in its observation mask).
         labelled = any(relative_path == ref or relative_path.endswith("/" + ref) for ref in self._labelled)
-        if self.masked and not labelled:
-            fills = getattr(self._backend, "nodata", {}).get((part, relative_path)) or []
-            mask = np.zeros(array.shape, bool)
-            for step, fill in enumerate(fills):
-                if fill is None:
-                    continue
-                frame = array if array.ndim == 3 else array[step]
-                hit = ~np.isfinite(frame) if math.isnan(fill) else frame == fill
-                if array.ndim == 3:
-                    mask |= hit
-                else:
-                    mask[step] |= hit
-            array = np.ma.array(array, mask=mask)
-        return array
+        fills = [] if labelled else list(getattr(self._backend, "nodata", {}).get((part, relative_path)) or [])
+        if steps is not None and array.ndim == 4 and len(fills) > 1:
+            fills = [fills[int(k)] for k in steps]
+        return _masked(array, fills)
+
+    def _steps(self, part: str, relative_path: str) -> int:
+        """How many time steps a Rumi payload holds, from its header alone."""
+        import rumi
+
+        header = self._backend.headers.get((part, relative_path))
+        if header is None:
+            header = rumi.info(source=self._gdal_path(part, relative_path)).header
+        shape = rumi.info(header=header).shape
+        return int(shape[0]) if len(shape) == 4 else 1
 
     def _shrink(self, width: int, height: int) -> int:
         """How much to reduce a raster when it is read: 1, 2, 4 or 8."""
@@ -548,7 +604,7 @@ class Dataset:
         if not self.masked or not hasattr(array, "shape") or (
                 slot.nodata is None and all(band.nodata is None for band in slot.bands)):
             return array
-        return np.ma.masked_where(_nodata_pixels(np.ma.getdata(array), slot), array)
+        return _with_mask(array, _nodata_pixels(np.ma.getdata(array), slot))
 
     def _mask_ignored(self, array, slot: Slot):
         """Mask the label values a loss must not score: ``ignore_index`` and
@@ -557,9 +613,9 @@ class Dataset:
         ignored += list(slot.ignore_classes or ())
         if not self.masked or not ignored:
             return array
-        if len(ignored) == 1:
-            return np.ma.masked_equal(array, ignored[0])
-        return np.ma.masked_where(np.isin(array, ignored), array)
+        data = np.ma.getdata(array)
+        hit = data == ignored[0] if len(ignored) == 1 else np.isin(data, ignored)
+        return _with_mask(array, hit)
 
     def _sample_shape(self, part: str, local: int) -> tuple[int, int]:
         """This sample's picture size, for a set or series that has no member here.
@@ -607,21 +663,32 @@ class Dataset:
             array = array.reshape(-1, width)
         return array
 
-    def _file(self, slot: Slot, index: int, frames: Sequence[int] | None = None) -> Any:
+    def _file(self, slot: Slot, index: int, frames: Sequence[int] | None = None,
+              window: Sequence[int] | None = None) -> Any:
         """A slot stored as one or more files of the sample.
 
-        `frames` keeps only those positions of a series stored one file per frame.
+        `frames` keeps only those positions of a series: the files of a series
+        stored one file per frame, or the time steps of a Rumi Cube (only those
+        steps are decoded). `window` is ``(row, column, height, width)`` in
+        pixels, applied to every raster of the slot.
         """
         part, local = self._locate(index)
         names = self._payload_paths(part, local, slot)
+        steps = None
         if frames is not None:
-            if slot.kind not in (SlotKind.MASK_SERIES, SlotKind.RASTER_SERIES) or slot.frames_field \
-                    or not (isinstance(slot.path, str) and VARIABLE_LEAF.fullmatch(slot.path)):
+            cube = len(names) == 1 and names[0].endswith(".rumi")
+            if slot.kind not in (SlotKind.MASK_SERIES, SlotKind.RASTER_SERIES, SlotKind.MASK_SET) \
+                    or slot.frames_field or not (cube or (isinstance(slot.path, str)
+                                                          and VARIABLE_LEAF.fullmatch(slot.path))):
                 raise ValueError(f"slot {slot.name!r}: frames can be chosen only in a series "
-                                 f"stored one file per frame")
-            if any(not 0 <= int(k) < len(names) for k in frames):
-                raise IndexError(f"slot {slot.name!r}: frames {list(frames)} outside 0..{len(names) - 1}")
-            names = [names[int(k)] for k in frames]
+                                 f"stored one file per frame or as one Rumi Cube")
+            count = self._steps(part, names[0]) if cube else len(names)
+            if any(not 0 <= int(k) < count for k in frames):
+                raise IndexError(f"slot {slot.name!r}: frames {list(frames)} outside 0..{count - 1}")
+            if cube:
+                steps = [int(k) for k in frames]
+            else:
+                names = [names[int(k)] for k in frames]
         bands = len(slot.bands) or None
 
         if slot.kind is SlotKind.VIDEO:
@@ -636,12 +703,12 @@ class Dataset:
             if isinstance(slot.path, str) and not VARIABLE_LEAF.fullmatch(slot.path):
                 # One file with one band per class: a set whose size is fixed by
                 # the legend rather than by the sample.
-                array = np.asarray(self._raster(part, names[0]))
+                array = np.asarray(self._raster(part, names[0], window=window))
                 if slot.classes and array.shape[0] != len(slot.classes):
                     raise ValueError(f"slot {slot.name!r}: {array.shape[0]} bands for "
                                      f"{len(slot.classes)} classes")
                 return array.astype(bool)
-            members = [np.asarray(self._raster(part, name)) for name in names]
+            members = [np.asarray(self._raster(part, name, window=window)) for name in names]
             if not members:
                 return np.zeros((0, *self._sample_shape(part, local)), dtype=bool)
             return np.stack([m.reshape(m.shape[-2:]).astype(bool) for m in members])
@@ -650,20 +717,21 @@ class Dataset:
             # All frames in one file, stacked on the band axis. The frame count
             # comes from the metadata, so a truncated file is caught rather than
             # silently reshaped into fewer frames.
-            array = self._raster(part, names[0])
+            array = self._raster(part, names[0], window=window)
             frames = int(self._lookup(index, slot.frames_field, slot=slot))
             channels = 1 if slot.kind is SlotKind.MASK_SERIES else (bands or 1)
             if array.shape[0] != frames * channels:
                 raise ValueError(f"slot {slot.name!r}: {array.shape[0]} bands, but "
                                  f"{slot.frames_field!r} says {frames} frames of {channels}")
             if slot.kind is SlotKind.MASK_SERIES:
-                return self._mask_ignored(array, slot)
+                return self._mask_ignored(_to_classes(array, slot), slot)
             return self._mask_nodata(array.reshape(frames, channels, *array.shape[1:]), slot)
 
         if len(names) == 1 and names[0].endswith(".rumi") and slot.kind in (
                 SlotKind.MASK_SERIES, SlotKind.RASTER_SERIES, SlotKind.MASK_SET):
             # A Rumi Cube holds the whole series in one file, (T, B, H, W).
-            array = self._raster(part, names[0], bands=None if slot.kind is not SlotKind.RASTER_SERIES else bands)
+            array = self._raster(part, names[0], bands=None if slot.kind is not SlotKind.RASTER_SERIES else bands,
+                                 window=window, steps=steps)
             if array.ndim == 3:
                 array = array[None]
             if slot.kind is SlotKind.RASTER_SERIES:
@@ -671,13 +739,13 @@ class Dataset:
             array = array[:, 0]
             if slot.kind is SlotKind.MASK_SET:
                 return np.asarray(array).astype(bool)
-            return self._mask_ignored(array, slot)
+            return self._mask_ignored(_to_classes(array, slot), slot)
 
         if slot.kind in (SlotKind.MASK_SERIES, SlotKind.RASTER_SERIES) or len(names) > 1:
             label = slot.kind is SlotKind.MASK_SERIES
-            frames = [self._raster(part, name, bands=None if label else bands) for name in names]
+            frames = [self._raster(part, name, bands=None if label else bands, window=window) for name in names]
             if label:
-                frames = [self._mask_ignored(f.reshape(f.shape[-2:]), slot) for f in frames]
+                frames = [self._mask_ignored(_to_classes(f.reshape(f.shape[-2:]), slot), slot) for f in frames]
             else:
                 frames = [self._mask_nodata(f, slot) for f in frames]
             if not frames:
@@ -694,11 +762,11 @@ class Dataset:
 
         if not names:
             return None
-        array = self._raster(part, names[0], bands=bands)
+        array = self._raster(part, names[0], bands=bands, window=window)
         if slot.kind in (SlotKind.MASK, SlotKind.INSTANCE_ID):
             # A mask is (H, W); a raster keeps its band axis.
             array = array[0] if array.ndim == 3 and array.shape[0] == 1 else array
-            return self._mask_ignored(array, slot)
+            return self._mask_ignored(_to_classes(array, slot), slot)
         return self._mask_nodata(array, slot)
 
     def _counts(self, slot: Slot, index: int, value: Any) -> list[int] | None:
@@ -782,15 +850,26 @@ class Dataset:
         return self.read(index)
 
     def read(self, index: int, slots: Sequence[str] | None = None,
-             frames: Mapping[str, Sequence[int]] | None = None) -> dict[str, SlotValue]:
+             frames: Mapping[str, Sequence[int]] | None = None,
+             window: Sequence[int] | None = None) -> dict[str, SlotValue]:
         """One sample, decoding only the slots named, or all of them.
 
         Decoding is most of the cost of a sample, so a caller that needs the
         label alone should not pay for a 13-band image. `frames` maps a series
-        stored one file per frame to the frame positions to decode, so one crop
-        of a sample holding thousands is one file read.
+        to the frame positions to decode: files of a series stored one file per
+        frame, or time steps of a Rumi Cube, so one crop of a sample holding
+        thousands is one file read.
+
+        `window` is ``(row, column, height, width)`` in pixels, applied to every
+        raster slot read: a Rumi file decodes only the tiles it touches (a
+        2 GB scene read as a 512 x 512 crop decodes about one tile per step);
+        other files are decoded and cropped. Geometry (boxes, polygons, points)
+        stays in the whole raster's pixel coordinates.
         """
         frames = dict(frames or {})
+        if window is not None and (len(window) != 4 or any(int(v) < 0 for v in window)
+                                   or int(window[2]) <= 0 or int(window[3]) <= 0):
+            raise ValueError(f"window {window!r} is not (row, column, height, width)")
         if index < 0:
             index += len(self)
         declared = list(self.contract.inputs) + list(self.contract.targets)
@@ -805,7 +884,7 @@ class Dataset:
         for slot in declared:
             try:
                 value = (self._field(slot, index) if slot.field
-                         else self._file(slot, index, frames.get(slot.name)))
+                         else self._file(slot, index, frames.get(slot.name), window))
             except KeyError:
                 if slot.optional:
                     continue
@@ -827,10 +906,149 @@ class Dataset:
         return sample
 
 
-def _has_palette(source) -> bool:
-    from rasterio.enums import ColorInterp
+#: Pictures Pillow decodes: no map grid, and no mask to ask GDAL for.
+PICTURES = (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp")
 
-    return source.colorinterp[0] == ColorInterp.palette
+#: Pillow modes decoded as GDAL decodes them (same values and dtype). Others (a
+#: 16-bit colour PNG, which Pillow narrows to 8 bits; 32-bit or float pictures)
+#: go to GDAL.
+_PIL_MODES = ("1", "L", "LA", "P", "PA", "RGB", "RGBA", "I;16")
+
+
+def _has_rasterio() -> bool:
+    global _RASTERIO
+    if _RASTERIO is None:
+        import importlib.util
+
+        _RASTERIO = importlib.util.find_spec("rasterio") is not None
+    return _RASTERIO
+
+
+_RASTERIO: bool | None = None
+
+
+def _fit_bands(array: np.ndarray, bands: int | None, name: str, palette: np.ndarray | None = None) -> np.ndarray:
+    """A decoded (C, H, W) file brought to the `bands` its slot declares.
+
+    The rule for a leaf whose files do not all have the slot's channel count:
+    channels past the slot's are dropped (an alpha band on some files); a single
+    channel under a slot of several is a palette expanded to its colours (`palette`,
+    256 x 4) or a grey picture repeated into every channel (a grey JPEG among
+    colour ones); any other count is an error.
+    """
+    if not bands or array.shape[0] == bands:
+        return array
+    if array.shape[0] > bands:
+        return array[:bands]
+    if array.shape[0] == 1:
+        if palette is not None:
+            return np.moveaxis(palette[np.asarray(array[0], dtype="uint8")], -1, 0)[:bands]
+        return np.broadcast_to(array, (bands, *array.shape[1:]))
+    raise ValueError(f"{name}: {array.shape[0]} channels, but the slot declares {bands}")
+
+
+def _png_wide(blob: bytes) -> bool:
+    """A PNG with 16-bit colour or grey-and-alpha samples, which Pillow narrows."""
+    return (blob[:8] == b"\x89PNG\r\n\x1a\n" and len(blob) > 25 and blob[24] == 16
+            and blob[25] in (2, 4, 6))
+
+
+def _picture(blob: bytes, name: str, bands: int | None, shrink, window: Sequence[int] | None):
+    """A JPEG, PNG or other picture decoded with Pillow to (C, H, W), or None when
+    only GDAL decodes it as stored (see `_PIL_MODES`).
+
+    No mask: a picture has no nodata tag, and an alpha channel is a band like
+    any other. A large picture is read reduced (`shrink`): a JPEG inside its
+    decoder (`draft`), others by `reduce`.
+    """
+    import io
+
+    from PIL import Image
+
+    if _png_wide(blob):
+        return None
+    with Image.open(io.BytesIO(blob)) as image:
+        if image.mode not in _PIL_MODES:
+            return None
+        width, height = image.size
+        factor = 1 if window is not None else shrink(width, height)
+        if factor > 1:
+            # Every `factor`-th pixel, as GDAL decimates; a JPEG first decodes at
+            # the smallest DCT scale still at least that size.
+            target = (width // factor, height // factor)
+            if image.format == "JPEG":
+                image.draft(image.mode, target)
+            if image.size != target:
+                image = image.resize(target, Image.Resampling.NEAREST)
+        if image.mode in ("P", "PA") and bands and bands > 1:
+            # Palette positions expanded to their colours, alpha last.
+            image = image.convert("RGBA")
+        array = np.asarray(image)
+    if array.dtype == bool:
+        array = array.astype("uint8")
+    if array.dtype.byteorder not in "=|":
+        array = array.astype(array.dtype.newbyteorder("="))
+    array = array[None] if array.ndim == 2 else np.moveaxis(array, -1, 0)
+    if window is not None:
+        row, col, h, w = (int(v) for v in window)
+        array = array[:, row:row + h, col:col + w]
+    return _fit_bands(array, bands, name)
+
+
+def _to_classes(array, slot: Slot):
+    """A mask stored with the publisher's own codes (``slot.class_codes``, code ->
+    class index) as class indices, in the dtype the slot gives (``class_dtype``),
+    so a loss sees 0..n-1 whatever the release wrote (0/255, 10..70, a palette).
+    A code the legend does not list is an error, not a silent class."""
+    if not slot.class_codes:
+        return array
+    data = np.ma.getdata(array)
+    codes = np.array(sorted(slot.class_codes), dtype="int64")
+    indices = np.array([slot.class_codes[int(c)] for c in codes], dtype="int64")
+    dtype = np.dtype(slot.class_dtype or ("uint8" if indices.max() < 256 else "int64"))
+    if data.dtype.kind in "ub" and data.dtype.itemsize <= 2:
+        table = np.full(256 ** data.dtype.itemsize, -1, dtype="int64")
+        table[codes[(codes >= 0) & (codes < table.size)]] = indices[(codes >= 0) & (codes < table.size)]
+        found = table[data]
+    else:
+        at = np.clip(np.searchsorted(codes, data), 0, len(codes) - 1)
+        found = np.where(codes[at] == data, indices[at], -1)
+    if (found < 0).any():
+        unknown = sorted(set(np.unique(data[found < 0]).tolist()))[:8]
+        raise ValueError(f"slot {slot.name!r}: codes {unknown} are not in its legend")
+    out = found.astype(dtype)
+    mask = np.ma.getmask(array)
+    return out if mask is np.ma.nomask and not np.ma.isMaskedArray(array) \
+        else np.ma.MaskedArray(out, mask=mask, copy=False)
+
+
+def _equal(values: np.ndarray, fill: float) -> np.ndarray:
+    """Where `values` hold `fill`; a NaN fill marks every non-finite value."""
+    return ~np.isfinite(values) if math.isnan(fill) else values == fill
+
+
+def _masked(array: np.ndarray, fills: Sequence[float | None]):
+    """`array` as a MaskedArray masking the stored nodata of each step, without
+    copying the data. One value for every step is one comparison over the whole
+    array; no value, or no pixel holding it, gives `nomask`."""
+    values = [None if f is None else float(f) for f in fills]
+    present = [f for f in values if f is not None]
+    mask: Any = np.ma.nomask
+    if present and array.dtype.kind in "biuf":
+        same = len({"nan" if math.isnan(f) else f for f in present}) == 1
+        if array.ndim == 3 or (same and len(present) == len(values)):
+            mask = _equal(array, present[0])
+            for fill in present[1:]:
+                if not same:
+                    mask |= _equal(array, fill)
+        else:
+            mask = np.zeros(array.shape, bool)
+            for step, fill in enumerate(values[:array.shape[0]]):
+                if fill is not None:
+                    mask[step] = _equal(array[step], fill)
+        if not mask.any():
+            mask = np.ma.nomask
+    return np.ma.MaskedArray(array, mask=mask, copy=False)
 
 
 def _wave(blob: bytes, name: str) -> tuple[np.ndarray, int]:

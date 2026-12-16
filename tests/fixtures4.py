@@ -40,11 +40,14 @@ def collection(contract: dict[str, Any], structure: list[str], levels: dict[str,
                geometry: dict[str, dict[str, Any]] | None = None,
                legends: dict[str, dict[str, str]] | None = None, tensor: bool = True,
                instruments: dict[str, list] | None = None, band_counts: dict[str, int] | None = None,
-               extra_levels: list[taco.Level] | None = None, id: str = "reading") -> taco.Collection:
+               extra_levels: list[taco.Level] | None = None, id: str = "reading",
+               codes: dict[str, dict[int, int]] | None = None,
+               code_dtypes: dict[str, str] | None = None) -> taco.Collection:
     """A collection declaring `contract`. A field slot, and a bare column pointer such
     as ``counts_field``, is read from ``<namespace>:<name>`` at the ``samples`` level
     unless `where` says otherwise. With ``tensor=False`` nothing of the contract is
-    written, as in a container that declares none."""
+    written, as in a container that declares none. `codes` keeps a mask's release
+    codes in its file ({code: class index}), as `encode` takes them."""
     from taco.extensions.collection.annotation import Annotation
     from taco.extensions.collection.instrument import Instrument
     from taco.extensions.collection.labels import Label, Labels, Legend
@@ -69,8 +72,9 @@ def collection(contract: dict[str, Any], structure: list[str], levels: dict[str,
         counts = {refs[slot.name]: 1 for slot in (*parsed.inputs, *parsed.targets)
                   if slot.path and not slot.bands}
         counts.update(band_counts or {})
-        encoded = taco_tensors_encode(parsed, refs, types, geometry, legends, instruments, counts)
-        assert_roundtrip(parsed, encoded, refs, types)
+        encoded = taco_tensors_encode(parsed, refs, types, geometry, legends, instruments, counts,
+                                      codes, code_dtypes)
+        assert_roundtrip(parsed, encoded, refs, types, codes, code_dtypes)
         groups["ml"] = ML(inputs=encoded.inputs, targets=encoded.targets)
 
         def labels(table):
@@ -92,12 +96,13 @@ def collection(contract: dict[str, Any], structure: list[str], levels: dict[str,
                            licenses=["CC-BY-4.0"], providers=["Asterisk Labs"], **groups)
 
 
-def taco_tensors_encode(parsed, refs, types, geometry, legends, instruments=None, band_counts=None):
+def taco_tensors_encode(parsed, refs, types, geometry, legends, instruments=None, band_counts=None,
+                        codes=None, code_dtypes=None):
     from taco_tensors.tensor import encode
 
     axes = {ref: "byx" for ref in refs.values() if ref.endswith(".rumi")}
     return encode(parsed, where=refs, axes=axes, column_types=types, geometry=geometry, legends=legends,
-                  instruments=instruments, band_counts=band_counts)
+                  instruments=instruments, band_counts=band_counts, codes=codes, code_dtypes=code_dtypes)
 
 
 #: Slot fields decode does not read back from the collection: the CRS and the
@@ -117,9 +122,10 @@ def _same(a: Any, b: Any, where: str = "") -> list[str]:
     return [] if a == b else [f"{where}: {a!r} != {b!r}"]
 
 
-def assert_roundtrip(contract: MLContract, encoded, where: dict[str, str], types: dict[str, str]) -> None:
+def assert_roundtrip(contract: MLContract, encoded, where: dict[str, str], types: dict[str, str],
+                     codes: dict | None = None, code_dtypes: dict | None = None) -> None:
     """`contract`, written as collection keys and read back, is the same contract,
-    with paths and fields under their new references."""
+    with paths and fields under their new references, and a coded mask's codes."""
     decoded = decode(document(encoded, types))
     expected = contract.model_dump(mode="python")
     for role in ("inputs", "targets"):
@@ -131,6 +137,9 @@ def assert_roundtrip(contract: MLContract, encoded, where: dict[str, str], types
                     slot[pointer] = where.get(slot[pointer], slot[pointer])
             for key in NOT_STORED:
                 slot[key] = None
+            if codes and slot["name"] in codes:
+                slot["class_codes"] = dict(codes[slot["name"]])
+                slot["class_dtype"] = (code_dtypes or {}).get(slot["name"])
     got = decoded.model_dump(mode="python")
     got["tasks"] = expected["tasks"]          # tasks are the collection's own field
     problems = _same(expected, got)

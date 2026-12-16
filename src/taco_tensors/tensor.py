@@ -115,6 +115,23 @@ def legend_codes(slot: Slot) -> dict[int, tuple[str, str | None, bool]]:
     return codes
 
 
+def release_codes(slot: Slot, codes: dict[int, int]) -> dict[int, tuple[str, str | None, bool]]:
+    """``labels:`` codes of a mask stored with the publisher's own codes: each code
+    (`codes`: stored code -> the slot's class index) named as its class, and marked
+    ``nodata`` where its class is the slot's ignore index. Every class must have a
+    code, so the classes come back in order."""
+    positional = legend_codes(slot)
+    missing = [i for i in range(len(slot.classes or [])) if i not in codes.values() and i != slot.ignore_index]
+    if missing:
+        raise ValueError(f"slot {slot.name!r}: classes {missing} have no stored code")
+    out = {}
+    for code, index in sorted(codes.items()):
+        if index not in positional:
+            raise ValueError(f"slot {slot.name!r}: code {code} maps to {index}, which is no class")
+        out[int(code)] = positional[index]
+    return out
+
+
 def _ring_area(ring: Any) -> float:
     """Twice the signed area, positive when the ring runs clockwise on screen (y down)."""
     xs, ys = [float(v) for v in ring[0::2]], [float(v) for v in ring[1::2]]
@@ -379,7 +396,9 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
            column_types: dict[str, str] | None = None,
            legends: dict[str, dict[str, str]] | None = None,
            geometry: dict[str, dict[str, Any]] | None = None,
-           band_counts: dict[str, int] | None = None) -> Encoded:
+           band_counts: dict[str, int] | None = None,
+           codes: dict[str, dict[int, int]] | None = None,
+           code_dtypes: dict[str, str] | None = None) -> Encoded:
     """State `contract` as TACO 4 keys plus the ``tensor:`` remainder.
 
     `where` maps each slot name to its new reference: a structure declaration or a
@@ -394,8 +413,14 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
     fixed raster input), ``angle`` (required for oriented boxes), ``classes``, and
     the ``reversed`` and ``closed`` columns :func:`orient` fills for polygons.
     `band_counts` gives the number of bands of each file whose slot lists no
-    bands, where ``values:files`` needs one entry per band.
+    bands, where ``values:files`` needs one entry per band. `codes` gives, per slot
+    name, the codes a mask file keeps as the publisher wrote them (stored code ->
+    class index): ``labels:files`` then lists those codes, and ``tensor:labels``
+    the map (``class_codes``) and the dtype of the indices a reader returns
+    (`code_dtypes`).
     """
+    codes = codes or {}
+    code_dtypes = code_dtypes or {}
     geometry = geometry or {}
     band_counts = band_counts or {}
     fixed = [where[s.name] for s in contract.inputs
@@ -479,10 +504,16 @@ def encode(contract: MLContract, *, where: dict[str, str], axes: dict[str, str],
                 annotation[ref] = record
 
         if slot.classes is not None:
-            (out.labels_files if is_file else out.labels_columns)[ref] = legend_codes(slot)
+            own = codes.get(slot.name)
+            if own is not None and not is_file:
+                raise ValueError(f"slot {slot.name!r}: stored codes apply to a mask file")
+            (out.labels_files if is_file else out.labels_columns)[ref] = (
+                release_codes(slot, own) if own is not None else legend_codes(slot))
             if slot.name in (legends or {}):
                 out.legends[ref] = legends[slot.name]
-            marker = _clean({"class_scheme": slot.class_scheme, "class_map": slot.class_map})
+            marker = _clean({"class_scheme": slot.class_scheme, "class_map": slot.class_map,
+                             "class_codes": None if own is None else {str(c): int(i) for c, i in sorted(own.items())},
+                             "class_dtype": code_dtypes.get(slot.name) if own is not None else None})
             if marker:
                 labels[ref] = marker
         if slot.ignore_classes:
@@ -699,7 +730,23 @@ def decode(document: dict[str, Any]) -> MLContract:
             classes = descriptions = None
             marker = labels_all.get(ref, {})
             no_data = list(marker.get("no_data") or [])     # containers written before labels 1.3.0
-            if legend:
+            class_codes = {int(c): int(i) for c, i in (marker.get("class_codes") or {}).items()} or None
+            if legend and class_codes:
+                # The file keeps the publisher's codes; each names its class index.
+                by_index: dict[int, dict[str, Any]] = {}
+                for code in sorted(class_codes):
+                    entry = legend[str(code)]
+                    index = class_codes[code]
+                    if entry.get("nodata") and index not in no_data:
+                        no_data.append(index)
+                    by_index.setdefault(index, entry)
+                count = 0
+                while count in by_index:
+                    count += 1
+                classes = [by_index[k]["name"] for k in range(count)]
+                described = [by_index[k].get("description") for k in range(count)]
+                descriptions = described if any(described) else None
+            elif legend:
                 codes = sorted(int(code) for code in legend)
                 no_data += [code for code in codes if legend[str(code)].get("nodata")]
                 # Classes are positional, 0..k-1; a nodata code past them (255) is
@@ -729,6 +776,7 @@ def decode(document: dict[str, Any]) -> MLContract:
                 units=values["units"] or _geometry_units(document, ref), nodata=values["nodata"],
                 classes=classes, class_descriptions=descriptions,
                 class_scheme=marker.get("class_scheme"), class_map=marker.get("class_map"),
+                class_codes=class_codes, class_dtype=marker.get("class_dtype"),
                 ignore_index=no_data[0] if no_data else None,
                 ignore_classes=ignored or None,
                 counts_field=document.get("tensor:annotation", {}).get(ref, {}).get("counts"),
@@ -744,4 +792,4 @@ def is_tensor(document: dict[str, Any]) -> bool:
 
 
 __all__ = ["KEYS", "VERSION", "Encoded", "decode", "document", "encode", "instrument_pairs", "is_tensor",
-           "legend_codes", "match_instrument", "orient", "restore"]
+           "legend_codes", "match_instrument", "orient", "release_codes", "restore"]
