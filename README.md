@@ -44,7 +44,7 @@ The same two lines draw a dataset with a different layout. Here is IDTReeS, with
 an RGB picture, a canopy height model, tree crowns as polygons (coloured by
 species) and one species per crown:
 
-![An IDTReeS sample: RGB with crown polygons, canopy height and the species list](https://raw.githubusercontent.com/OscarPellicer/taco-tensors/main/docs/idtrees.png)
+![An IDTReeS sample: RGB with crown polygons, canopy height and the species list](https://raw.githubusercontent.com/OscarPellicer/taco-tensors/main/docs/idtrees_crowns.png)
 
 Samples can be chosen from the metadata before any raster is read, and only the
 variables asked for are decoded:
