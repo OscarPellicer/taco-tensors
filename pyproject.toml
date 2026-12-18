@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "taco-tensors"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read TACO containers as typed, decoded arrays, using each collection's ML contract."
 readme = "README.md"
 license = "MIT"
@@ -15,18 +15,20 @@ authors = [
 ]
 keywords = ["earth-observation", "machine-learning", "taco"]
 dependencies = [
-    # TACO 0.8 (the `taco-eo` distribution, import name `taco`): the reader and
-    # metadata models this package builds on.
-    "taco-eo>=0.8.2",
+    # TACO 4 (the `taco-eo` distribution, import name `taco`) and Rumi, the raster
+    # format its containers store.
+    "taco-eo>=0.18.0",
+    "rumi-eo>=0.33.0",
     "numpy>=1.24",
     "pyarrow>=14",
     "pydantic>=2.8",
     "matplotlib>=3.7",
     "pillow>=10",
-    "rasterio>=1.3",
 ]
 
 [project.optional-dependencies]
+# GeoTIFF, JPEG 2000 and other GDAL formats stored verbatim in a container.
+gdal = ["rasterio>=1.3"]
 test = ["pytest>=8"]
 dev = ["pytest>=8", "ruff>=0.5"]
 
