@@ -33,8 +33,8 @@ Issues = "https://github.com/OscarPellicer/taco-tensors/issues"
 [project.optional-dependencies]
 # GeoTIFF, JPEG 2000 and other GDAL formats stored verbatim in a container.
 gdal = ["rasterio>=1.3"]
-test = ["pytest>=8"]
-dev = ["pytest>=8", "ruff>=0.5"]
+test = ["pytest>=8", "taco-eo[writer]"]
+dev = ["pytest>=8", "taco-eo[writer]", "ruff>=0.5"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/taco_tensors"]
@@ -42,7 +42,11 @@ packages = ["src/taco_tensors"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-config --strict-markers"
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # raised inside rasterio by affine 3
+    "ignore:Use `@` matmul:PendingDeprecationWarning",
+]
 xfail_strict = true
 
 [tool.ruff]
