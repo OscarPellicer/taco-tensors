@@ -9,7 +9,7 @@ description = "Read TACO containers as typed, decoded arrays, using each collect
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Oscar J. Pellicer-Valero", email = "oscarj1994@gmail.com" },
 ]
@@ -25,6 +25,10 @@ dependencies = [
     "matplotlib>=3.7",
     "pillow>=10",
 ]
+
+[project.urls]
+Repository = "https://github.com/OscarPellicer/taco-tensors"
+Issues = "https://github.com/OscarPellicer/taco-tensors/issues"
 
 [project.optional-dependencies]
 # GeoTIFF, JPEG 2000 and other GDAL formats stored verbatim in a container.
@@ -42,7 +46,7 @@ filterwarnings = ["error"]
 xfail_strict = true
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
