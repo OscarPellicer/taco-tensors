@@ -22,26 +22,26 @@ from .tensor import is_tensor
 
 DATA_DIR = "DATA"
 
-#: Namespaces a contract's bare column name may be stored under, preferred first.
-#: `ds` holds a TACO 4 dataset's own columns.
+# Namespaces a contract's bare column name may be stored under, preferred first.
+# `ds` holds a TACO 4 dataset's own columns.
 COLUMN_NAMESPACES = ("tensor", "ml", "ds")
 
-#: `prefix*[a,b].ext`, the spec's declaration of a leaf whose file count varies
-#: from sample to sample. The bracket is the permitted RANGE of that count, not
-#: a character class.
+# `prefix*[a,b].ext`, the spec's declaration of a leaf whose file count varies
+# from sample to sample. The bracket is the permitted RANGE of that count, not
+# a character class.
 VARYING_LEAF = re.compile(r"(?P<stem>.*?)\*\[\d+\s*,\s*\d+\](?P<ext>\.[^.]+)")
 
-#: How many numbers make one object, for geometry stored as a flat list.
+# How many numbers make one object, for geometry stored as a flat list.
 GEOMETRY_WIDTH = {VariableKind.BBOX_2D: 4, VariableKind.BBOX_OBB: 5, VariableKind.POINT_2D: 2}
 
-#: Kinds whose values are pixel positions in the raster beside them.
+# Kinds whose values are pixel positions in the raster beside them.
 PIXEL_GEOMETRY = (VariableKind.BBOX_2D, VariableKind.BBOX_OBB, VariableKind.POLYGON, VariableKind.POINT_2D)
 
-#: Kinds that cover the picture, and so must keep lining up with each other.
+# Kinds that cover the picture, and so must keep lining up with each other.
 SPATIAL = (VariableKind.RASTER, VariableKind.RASTER_SERIES, VariableKind.MASK, VariableKind.MASK_SERIES,
            VariableKind.MASK_SET, VariableKind.INSTANCE_ID)
 
-#: Kinds whose metadata value is a list that is really an array.
+# Kinds whose metadata value is a list that is really an array.
 ARRAY_FIELDS = (VariableKind.CLASS_MULTIHOT, VariableKind.CLASS_SEQUENCE, VariableKind.CLASS_DISTRIBUTION,
                 VariableKind.POINT_2D, VariableKind.BBOX_2D, VariableKind.BBOX_OBB, VariableKind.POLYGON)
 
@@ -52,7 +52,7 @@ class VariableValue:
 
     A variable is one part of a sample: an image, a mask, a set of boxes, a caption.
     This pairs the decoded array with the variable's declaration, so the numbers can
-    be read without going back to the contract -- what they measure, which unit
+    be read without going back to the contract: what they measure, which unit
     they are in, and what the class indices stand for.
     """
 
@@ -155,8 +155,8 @@ class VariableValue:
 
         Raises unless `scale_factor` and `scale_offset` invert the transform the
         values were stored with. They do not when that transform was non-linear
-        or computed per image -- a quantile stretch, a gamma curve, an 8-bit
-        quicklook -- nor when the stored value is already an index such as NDVI.
+        or computed per image (a quantile stretch, a gamma curve, an 8-bit
+        quicklook), nor when the stored value is already an index such as NDVI.
         Those variables are `render`, and no multiplication recovers the quantity.
 
         Pixels equal to the variable's ``nodata``, or to their band's, are not observations, so they come
@@ -447,7 +447,7 @@ class Dataset:
         (spec 5.2). The `*` is NOT a filesystem glob: it is a cardinal index, so
         the files are `prefix0.ext`, `prefix1.ext`, ... `prefix(k-1).ext` with
         `a <= k <= b` for this sample. Reading it as a glob matches only the
-        names whose digits happen to fall in the bracket -- `m*[3,9].tif`
+        names whose digits happen to fall in the bracket: `m*[3,9].tif`
         against `m0..m7` finds one file of eight, and against `m0..m2` none.
         """
         payloads = self._payloads[part]
@@ -926,12 +926,12 @@ class Dataset:
         return sample
 
 
-#: Pictures Pillow decodes: no map grid, and no mask to ask GDAL for.
+# Pictures Pillow decodes: no map grid, and no mask to ask GDAL for.
 PICTURES = (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp")
 
-#: Pillow modes decoded as GDAL decodes them (same values and dtype). Others (a
-#: 16-bit colour PNG, which Pillow narrows to 8 bits; 32-bit or float pictures)
-#: go to GDAL.
+# Pillow modes decoded as GDAL decodes them (same values and dtype). Others (a
+# 16-bit colour PNG, which Pillow narrows to 8 bits; 32-bit or float pictures)
+# go to GDAL.
 _PIL_MODES = ("1", "L", "LA", "P", "PA", "RGB", "RGBA", "I;16")
 
 

@@ -105,8 +105,8 @@ def taco_tensors_encode(parsed, refs, types, geometry, legends, instruments=None
                   instruments=instruments, band_counts=band_counts, codes=codes, code_dtypes=code_dtypes)
 
 
-#: Variable fields decode does not read back from the collection: the CRS and the
-#: frame count are read from the payloads and the metadata.
+# Variable fields decode does not read back from the collection: the CRS and the
+# frame count are read from the payloads and the metadata.
 NOT_STORED = ("crs", "frames_field")
 
 

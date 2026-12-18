@@ -61,19 +61,19 @@ from .contract import Band, Calibration, MLContract, Modality, ProcessingLevel, 
 VERSION = "0.3.0"
 KEYS = ("tensor:raster", "tensor:annotation", "tensor:instrument", "tensor:labels", "tensor:policy")
 
-#: Kinds whose value is a raster file.
+# Kinds whose value is a raster file.
 _FILE_KINDS = (VariableKind.RASTER, VariableKind.RASTER_SERIES, VariableKind.MASK, VariableKind.MASK_SERIES,
                VariableKind.MASK_SET, VariableKind.INSTANCE_ID)
 _MASK_KINDS = (VariableKind.MASK, VariableKind.MASK_SERIES, VariableKind.MASK_SET, VariableKind.INSTANCE_ID)
 _GEOMETRY = {VariableKind.BBOX_2D: "xyxy", VariableKind.BBOX_OBB: "cxcywha", VariableKind.POINT_2D: "xy",
              VariableKind.POLYGON: "polygon"}
-#: upstream annotation format -> the kind it is read as
+# upstream annotation format -> the kind it is read as
 _FORMATS = {"xyxy": VariableKind.BBOX_2D, "xywh": VariableKind.BBOX_2D, "cxcywh": VariableKind.BBOX_2D,
             "cxcywha": VariableKind.BBOX_OBB, "xyxyxyxy": VariableKind.BBOX_OBB, "xy": VariableKind.POINT_2D,
             "polygon": VariableKind.POLYGON, "xy-rings": VariableKind.POLYGON}
-#: Radar polarisations the variable model's Band holds.
+# Radar polarisations the variable model's Band holds.
 _POLARISATIONS = ("VV", "VH", "HH", "HV")
-#: Name given to an ignored code that the variable's classes do not name.
+# Name given to an ignored code that the variable's classes do not name.
 _UNNAMED_NODATA = "unlabelled"
 _TEXT = (VariableKind.TEXT, VariableKind.TEXT_SEQUENCE)
 _VIDEO = (".mp4", ".webm", ".mov", ".avi", ".mkv")
@@ -187,19 +187,19 @@ class Encoded:
 
     inputs: list[str] = field(default_factory=list)
     targets: list[str] = field(default_factory=list)
-    #: ref -> code -> (name, description, nodata), for ``labels:files`` / ``labels:columns``
+    # ref -> code -> (name, description, nodata), for ``labels:files`` / ``labels:columns``
     labels_files: dict[str, dict[int, tuple[str, str | None, bool]]] = field(default_factory=dict)
     labels_columns: dict[str, dict[int, tuple[str, str | None, bool]]] = field(default_factory=dict)
-    #: ref -> {name, version, url}, for ``labels:legends``
+    # ref -> {name, version, url}, for ``labels:legends``
     legends: dict[str, dict[str, str]] = field(default_factory=dict)
-    #: field -> {format, coordinates, file, angle, classes}, for ``annotation:columns``
+    # field -> {format, coordinates, file, angle, classes}, for ``annotation:columns``
     annotation: dict[str, dict[str, Any]] = field(default_factory=dict)
-    #: file -> its ``instrument:files`` entry (1.1.0): ``{"instruments": [...], "bands": [...]}``
-    #: when every band comes from the same instruments, else ``[{"band", "instruments"}, ...]``
+    # file -> its ``instrument:files`` entry (1.1.0): ``{"instruments": [...], "bands": [...]}``
+    # when every band comes from the same instruments, else ``[{"band", "instruments"}, ...]``
     instrument_files: dict[str, dict[str, Any] | list[dict[str, Any]]] = field(default_factory=dict)
-    #: instruments missing from AEOI, for ``instrument:instruments``
+    # instruments missing from AEOI, for ``instrument:instruments``
     instrument_custom: dict[str, dict[str, Any]] = field(default_factory=dict)
-    #: file -> one ``{band, scale?, offset?, unit?, nodata?}`` per band in file order, for ``values:files``
+    # file -> one ``{band, scale?, offset?, unit?, nodata?}`` per band in file order, for ``values:files``
     values_files: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     tensor: dict[str, Any] = field(default_factory=dict)
 
@@ -290,10 +290,10 @@ def _instrument_entry(variable: Variable, candidates: list[Any], custom: dict[st
     return None if names is None else {"instruments": list(candidates), "bands": names}
 
 
-#: (values:files key, variable field, band field) for each value ``values:`` holds.
+# (values:files key, variable field, band field) for each value ``values:`` holds.
 _VALUE_FIELDS = (("scale", "scale_factor", "scale_factor"), ("offset", "scale_offset", "scale_offset"),
                  ("unit", "units", "unit"), ("nodata", "nodata", "nodata"))
-#: The dimensionless unit. ``values:`` omits the unit of a unitless band.
+# The dimensionless unit. ``values:`` omits the unit of a unitless band.
 _UNITLESS = "1"
 
 

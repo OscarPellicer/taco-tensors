@@ -123,7 +123,7 @@ def test_radar_bands_are_matched_to_aeoi_by_polarisation() -> None:
     assert [(band.polarisation, band.gsd_m) for band in variable.bands] == [("VV", 10.0), ("VH", 10.0)]
 
 
-#: Sentinel-2 bands as AEOI records them; a band matched to an instrument is read back with its record.
+# Sentinel-2 bands as AEOI records them; a band matched to an instrument is read back with its record.
 S2_RED = {"common_name": "red", "center_wavelength": 664.6, "full_width_half_max": 30.0, "gsd_m": 10.0}
 S2_NIR = {"common_name": "nir", "center_wavelength": 832.8, "full_width_half_max": 118.0, "gsd_m": 10.0}
 

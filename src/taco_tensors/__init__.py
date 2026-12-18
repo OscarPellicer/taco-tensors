@@ -1,9 +1,8 @@
 """Typed samples and plots for TACO collections that declare an ML contract.
 
-``taco.read`` returns metadata; this returns the arrays a model consumes. The
-collection's contract (``tensor:contract``, or ``ml:contract`` in containers
-written before that namespace) says what each variable is, and the reader decodes
-it accordingly.
+``taco`` gives access to the metadata and the files. This package returns the
+decoded arrays, using the collection's contract to know what each variable is
+(input or target, bands, classes, nodata).
 
     from taco_tensors import Dataset, plot_sample
 

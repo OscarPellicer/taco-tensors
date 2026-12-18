@@ -4,9 +4,9 @@
 role of each asset, the shape of each target, and the physical meaning of the
 values.
 
-A collection stores the contract under ``ml:contract`` today, and will store it
-under ``tensor:contract`` once that namespace is in use. :func:`contract_of`
-reads either, preferring ``tensor:``.
+In a TACO 4 collection the contract is assembled from several extensions (see
+:mod:`taco_tensors.tensor`). Older collections store it whole under
+``tensor:contract`` or ``ml:contract``, and :func:`contract_of` reads either.
 """
 
 from __future__ import annotations
@@ -160,8 +160,8 @@ class ClassScheme(_Vocabulary):
     BINARY = "ml:binary"                 #: negative and positive, e.g. flood or no flood
 
 
-#: The classes of each scheme, in index order. Index 0 of LC11 is kept for pixels
-#: with no data, so a class that maps nowhere is never counted as a real one.
+# The classes of each scheme, in index order. Index 0 of LC11 is kept for pixels
+# with no data, so a class that maps nowhere is never counted as a real one.
 SCHEME_CLASSES: dict[ClassScheme, tuple[str, ...]] = {
     ClassScheme.LC11: (
         "no_data", "tree_cover", "shrubland", "grassland", "cropland", "built_up",
@@ -285,7 +285,7 @@ class MLContract(CollectionModel):
         return self
 
 
-#: Collection keys a contract may be stored under, preferred first.
+# Collection keys a contract may be stored under, preferred first.
 CONTRACT_KEYS = ("tensor:contract", "ml:contract")
 
 
@@ -302,7 +302,7 @@ def contract_of(collection: dict[str, Any]) -> MLContract:
     return MLContract.model_validate(collection[key])
 
 
-#: Names before the rename to "variable", kept for one release.
+# Names before the rename to "variable", kept for one release.
 _DEPRECATED = {"Slot": "Variable", "SlotKind": "VariableKind"}
 
 

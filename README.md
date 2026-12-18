@@ -33,4 +33,6 @@ plot_sample(sample)
 - `taco_tensors.origin`: the `origin` TACO extension, which keeps a publisher's own
   split label beside `split:split` ([spec](extensions/origin/README.md)).
 
-Install next to TACO: `pip install -e .`. Tests: `python -m pytest tests`.
+Needs TACO 0.18.0 or later (tested on 0.18.0 and 0.19.0) and Rumi. Install with
+`pip install -e .`, or `pip install -e ".[gdal]"` to also read GeoTIFF and JPEG 2000
+files stored verbatim. Tests: `python -m pytest tests`.

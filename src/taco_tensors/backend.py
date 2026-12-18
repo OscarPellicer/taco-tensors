@@ -1,11 +1,10 @@
-"""Where the reader meets TACO: every call into ``taco`` goes through here.
+"""Access to the container. All calls into ``taco`` are in this module.
 
-:class:`taco_tensors.Dataset` needs six things from a container, and nothing
-else: its collection document, its metadata levels, which archive each row
-belongs to, where each payload's bytes are, the bytes themselves, and a path
-GDAL can open them by. A backend provides them. :class:`ForkBackend` does it
-with the TACO 0.8 reader (``taco.reader.dataset.Dataset.level``) and by reading
-the archives' own tables; :class:`UpstreamBackend` with upstream TACO 4.0.0.
+A backend gives :class:`taco_tensors.Dataset` the collection document, the
+metadata levels, the archive each row belongs to, the byte range of each
+payload, its bytes, and a path GDAL can open. :class:`UpstreamBackend` reads
+TACO 4.0.0 containers with upstream TACO. :class:`ForkBackend` reads older
+containers with the TACO 0.8 reader.
 """
 
 from __future__ import annotations
@@ -19,10 +18,10 @@ from typing import Any, Protocol
 
 import pyarrow as pa
 
-#: Which partition a TACOCAT row came from (spec 7.5).
+# Which partition a TACOCAT row came from (spec 7.5).
 SOURCE_COLUMN = "internal:source_file"
 
-#: Which archive a row of a multi-archive read came from.
+# Which archive a row of a multi-archive read came from.
 PART_COLUMN = "source_file"
 
 SAMPLE_LEVEL = "sample"
@@ -37,15 +36,15 @@ class Backend(Protocol):
     ``<local id>/<leaf>`` as the container's tables store it.
     """
 
-    #: What the dataset was opened from: the catalog, or the first part.
+    # What the dataset was opened from: the catalog, or the first part.
     path: str
-    #: Part name -> the archive or folder that holds that part's payloads.
+    # Part name -> the archive or folder that holds that part's payloads.
     files: dict[str, str]
-    #: The collection document of each part, in part order (one for a catalog).
+    # The collection document of each part, in part order (one for a catalog).
     documents: list[dict[str, Any]]
-    #: True where the rows come from a consolidated TACOCAT.
+    # True where the rows come from a consolidated TACOCAT.
     is_catalog: bool
-    #: The underlying TACO reader, for callers that need more than this API.
+    # The underlying TACO reader, for callers that need more than this API.
     reader: Any
 
     def level_names(self) -> Sequence[str]:
@@ -225,7 +224,7 @@ class ForkBackend:
 
 
 class UpstreamBackend:
-    """A TACO 4.0.0 container read with upstream TACO (``taco-eo`` 0.17): one ZIP or
+    """A TACO 4.0.0 container read with upstream TACO (``taco-eo`` 0.18 or later): one ZIP or
     FOLDER, the ZIP partitions of one collection, or a TACOCAT. Its levels are
     ``samples``, ``sample`` and ``sample/<folder>``.
 
@@ -264,9 +263,9 @@ class UpstreamBackend:
             self.documents = [_document(part) for part in self.parts]
             self.reader = taco.open_dataset(list(self.parts) if len(self.parts) > 1 else self.parts[0])
             self._source = "source_file" if len(self.parts) > 1 else None
-        #: Per (part, Rumi payload), its header.
+        # Per (part, Rumi payload), its header.
         self.headers: dict[tuple[str, str], bytes] = {}
-        #: Per (part, Rumi payload), the nodata each source file (each Cube frame) tagged.
+        # Per (part, Rumi payload), the nodata each source file (each Cube frame) tagged.
         self.nodata: dict[tuple[str, str], list[float | None]] = {}
 
     def level_names(self) -> Sequence[str]:

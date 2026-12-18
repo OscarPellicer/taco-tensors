@@ -1,8 +1,6 @@
-"""Draw one sample: every variable, rendered according to what the contract says it is.
+"""Plot one sample, one panel per variable, using the contract to choose how.
 
-The layout is the same for every dataset, which is the point -- a collection you
-have never seen renders the same way as one you know. Inputs are drawn first,
-then targets, so a figure reads in the order a model consumes it.
+The layout does not depend on the dataset. Inputs are drawn first, then targets.
 """
 
 from __future__ import annotations
@@ -12,26 +10,26 @@ import numpy as np
 from .contract import Calibration, Modality, VariableKind
 from .dataset import VariableValue
 
-#: Panels are drawn at this many columns unless told otherwise.
+# Panels are drawn at this many columns unless told otherwise.
 COLUMNS = 4
 
-#: Rasters larger than this are subsampled for display only.
+# Rasters larger than this are subsampled for display only.
 MAX_DISPLAY_PX = 1_200
 
-#: Frames drawn per series. A dataset can hold dozens of dates across dozens of
-#: variables, and drawing every one produces a figure tens of thousands of pixels
-#: tall. What is left out is reported, never dropped in silence.
+# Frames drawn per series. A dataset can hold dozens of dates across dozens of
+# variables, and drawing every one produces a figure tens of thousands of pixels
+# tall. What is left out is reported, never dropped in silence.
 MAX_FRAMES = 4
 
-#: A legend never exceeds this many entries, or this many characters per entry.
-#: What is dropped is counted, so a panel says how much it is not showing.
+# A legend never exceeds this many entries, or this many characters per entry.
+# What is dropped is counted, so a panel says how much it is not showing.
 LEGEND_MAX_ENTRIES = 8
 LEGEND_MAX_CHARS = 22
 
-#: Up to this many entries a legend is drawn inside its panel; beyond it, beside.
+# Up to this many entries a legend is drawn inside its panel; beyond it, beside.
 LEGEND_INSIDE_MAX = 6
 
-#: Colormaps by modality, so the same quantity looks the same across datasets.
+# Colormaps by modality, so the same quantity looks the same across datasets.
 COLORMAPS = {
     Modality.SAR: "gray",
     Modality.THERMAL: "inferno",
@@ -42,9 +40,9 @@ COLORMAPS = {
 
 GEOMETRY = (VariableKind.BBOX_2D, VariableKind.BBOX_OBB, VariableKind.POLYGON, VariableKind.POINT_2D)
 
-#: Numbers per object, by kind. Geometry is stored flat, so this is what turns a
-#: run of coordinates back into objects. A polygon has no fixed stride: its rings
-#: are segmented by the lengths in the variable's `counts_field`.
+# Numbers per object, by kind. Geometry is stored flat, so this is what turns a
+# run of coordinates back into objects. A polygon has no fixed stride: its rings
+# are segmented by the lengths in the variable's `counts_field`.
 STRIDE = {VariableKind.BBOX_2D: 4, VariableKind.BBOX_OBB: 5, VariableKind.POINT_2D: 2}
 SERIES = (VariableKind.RASTER_SERIES, VariableKind.MASK_SERIES)
 
@@ -96,8 +94,8 @@ def _rgb_bands(variable) -> list[int] | None:
     return None
 
 
-#: Height over width for a panel of text. A square row around three lines of
-#: text is mostly blank, and a figure of scalars was more gap than content.
+# Height over width for a panel of text. A square row around three lines of
+# text is mostly blank, and a figure of scalars was more gap than content.
 TEXT_ASPECT = 0.45
 
 
