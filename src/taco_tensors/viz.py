@@ -239,7 +239,10 @@ def _draw_text(value: VariableValue, axis) -> str:
 
 
 def _rings(value: VariableValue) -> list[np.ndarray]:
-    """Split a flat run of polygon coordinates into one array of vertices per ring."""
+    """One array of vertices per ring, from a list of rings or a flat run of coordinates."""
+    if isinstance(value.array, list):
+        rings = [np.asarray(ring, dtype="float64").reshape(-1, 2) for ring in value.array]
+        return [ring for ring in rings if len(ring) >= 3]
     flat = np.asarray(value.array, dtype="float64").ravel()
     lengths = list(value.counts or [])
     # A count may be given in vertices or in coordinates; the totals say which.
@@ -261,19 +264,19 @@ def _overlay(axis, value: VariableValue, labels: VariableValue | None) -> None:
     import matplotlib.pyplot as plt
     from matplotlib.patches import Polygon, Rectangle
 
-    flat = np.asarray(value.array, dtype="float64").ravel()
-    if flat.size == 0:
-        return
     classes = None if labels is None else np.atleast_1d(np.asarray(labels.array))
     palette = plt.get_cmap("tab10")
 
     if value.kind is VariableKind.POLYGON:
         for position, ring in enumerate(_rings(value)):
             index = int(classes[position]) if classes is not None and position < len(classes) else 0
-            axis.add_patch(Polygon(ring, closed=True, fill=False, lw=0.6,
+            axis.add_patch(Polygon(ring, closed=True, fill=False, lw=1.0,
                                    edgecolor=palette(index % 10)))
         return
 
+    flat = np.asarray(value.array, dtype="float64").ravel()
+    if flat.size == 0:
+        return
     stride = STRIDE.get(value.kind, 4)
     if flat.size % stride:
         return

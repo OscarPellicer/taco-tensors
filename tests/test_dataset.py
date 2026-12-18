@@ -66,3 +66,14 @@ def test_a_field_is_found_in_the_tensor_namespace(tmp_path: Path) -> None:
     assert "tensor:label" in dataset.table.column_names
     assert [dataset[index]["label"].array for index in range(2)] == [0, 1]
     assert dataset.lookup(1, "label") == 1
+
+
+def test_polygons_given_as_a_list_are_drawn_ring_by_ring():
+    from types import SimpleNamespace
+
+    from taco_tensors.viz import _rings
+
+    square = np.array([[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]])
+    rings = _rings(SimpleNamespace(array=[square, square + 10, square[:3] + 20], counts=None))
+    assert [len(ring) for ring in rings] == [4, 4, 3]
+    np.testing.assert_array_equal(rings[1], square + 10)
